@@ -53,6 +53,7 @@ Prefer a plain download? Get [`CheckUpdates.zip`](https://check-updates.armanali
 | Checks every installed app on launch or with **Check** | ✓ | ✓ |
 | **Update All**, or one app at a time | ✓ | ✓ (double-click or right-click) |
 | Live download percentage and spinner | ✓ | ✓ |
+| Says **Updated** only after it has seen the new version on your computer | ✓ | ✓ |
 | Clear reason when an update fails, with a fix button | ✓ | ✓ |
 | Apps that need your password / admin rights | Asks for the Mac password right away | Right-click → **Retry as Administrator** (UAC) |
 | Hide apps you don't want checked | Right-click → **Hide from List** | Right-click → **Hide from List** |
@@ -64,12 +65,15 @@ Prefer a plain download? Get [`CheckUpdates.zip`](https://check-updates.armanali
 | | Mac | Windows |
 |---|---|---|
 | Finds latest versions | App Store, [Homebrew](https://brew.sh) cask catalog, and the app's own update feed (Sparkle feed from Info.plist or found inside the app, electron-builder `app-update.yml`). The newest answer wins. App Store apps are compared by their short version only, since the build number (Office: `16.115.26110837`) is not what the store reports. | [winget](https://learn.microsoft.com/windows/package-manager/winget/), Windows' built-in package manager (`winget upgrade --include-unknown`): the winget catalog and the Microsoft Store, including apps whose installed version winget can't read (shown as `Unknown`) |
-| Updates | `brew install --cask --force`, App Store, or the app's own updater | `winget upgrade --id <app> --silent`, elevated through UAC when needed |
+| Updates | `brew update`, then `brew fetch` (the app stays open) and `brew install --cask --force`. App Store apps open the App Store: Apple lets no other app install them. Apps that Homebrew can't safely replace open their own updater or website. | `winget upgrade --id <app> --silent`, elevated through UAC when needed |
+| Confirms an update | Reads the version from the app on disk. If nothing changed, it tries `brew reinstall`, and then reports the failure | Asks winget again. If the old version is still installed, it reports the failure |
 | Settings stored in | macOS user defaults (`com.armanalis.checkupdates`) | `%APPDATA%\CheckUpdates\settings.txt` |
 | Installed to | `/Applications` (or `~/Applications`) | `%LOCALAPPDATA%\Programs\CheckUpdates`, with a Start menu shortcut |
 | Code | [`main.swift`](main.swift) (SwiftUI) | [`windows/`](windows) (C#, WinForms, .NET Framework 4.8) |
 
 Nothing is sent anywhere except version lookups: on Mac to Apple, Homebrew and the apps' own update feeds; on Windows through winget to Microsoft's catalogs.
+
+**Mac, first update:** macOS asks if Check Updates may change other apps. Allow it in System Settings → Privacy & Security → **App Management**, then press **Update All** again. A new version of Check Updates needs this again, because the app isn't signed with an Apple developer ID.
 
 Mac: check which source answered for every app, and where they disagree:
 
@@ -85,7 +89,7 @@ windows/build.sh      # Windows exe → website/public/CheckUpdates.exe; runs th
 ./make_icon.sh        # regenerate AppIcon.icns
 ```
 
-The Windows app targets .NET Framework 4.8, which ships with Windows 10 and 11, so the 60 KB `.exe` runs without installing anything.
+The Windows app targets .NET Framework 4.8, which ships with Windows 10 and 11, so the 70 KB `.exe` runs without installing anything.
 Testing it on a real PC: [`windows/TEST-CHECKLIST.md`](windows/TEST-CHECKLIST.md).
 
 Deploy the website (Cloudflare Workers): `cd website && npx wrangler deploy`

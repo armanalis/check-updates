@@ -10,7 +10,7 @@ Süre: yaklaşık 20 dakika. Her maddeyi işaretle, sorun olanın ekran görünt
 - [ ] Aynı PowerShell penceresinde şunu çalıştır:
       `Get-FileHash $env:LOCALAPPDATA\Programs\CheckUpdates\CheckUpdates.exe`
       Çıkan kod tam olarak şu olmalı:
-      `C729B3E57BCA4A672F8C7D85CB79D6EA5DD79EBE52A204A386B71415CD625423`
+      `46B9803226F7ACC8CC36C86C9BB66984A15882FEFCD94B7B5ED6506EF5A9E048`
       Aynıysa dosya, Mac'te derlenen dosyanın birebir aynısı demek.
 - [ ] Dosyaya sağ tıkla → **Microsoft Defender ile tara**. "Tehdit bulunamadı" demeli.
 - [ ] Defender bir şey bulursa çalıştırma. Uyarının ekran görüntüsünü al.
@@ -32,9 +32,10 @@ Süre: yaklaşık 20 dakika. Her maddeyi işaretle, sorun olanın ekran görünt
 ## 4. Güncelleme (5 dk)
 
 - [ ] Listeden küçük bir uygulamayı seç (Chrome gibi açık olmayan bir şey) → **Seçileni Güncelle**.
-- [ ] Durum sütununda dönen çark ve **%** yüzde görünüyor, sonra "✓ Güncellendi" yazıyor.
+- [ ] Durum sütununda dönen çark ve **%** yüzde görünüyor, sonra "Kuruldu, kontrol ediliyor…", en sonda yeşil "✓ Güncellendi" yazıyor. "Yüklü" sütunu yeni sürümü gösteriyor.
 - [ ] Yönetici izni (UAC) sorarsa **Evet** de, güncelleme devam etmeli.
-- [ ] Güncellenen uygulama listeden kalkıyor (yeniden kontrolden sonra).
+- [ ] **Kontrol Et**'e bas: az önce güncellenen uygulama artık listede olmamalı. Hâlâ oradaysa bu bir hatadır, ekran görüntüsünü al.
+- [ ] İnterneti kapatıp **Kontrol Et**'e bas: "Hepsi güncel" değil, "Kontrol edilemedi" yazmalı.
 - [ ] **Hepsini Güncelle**: önce onay soruyor mu? İptal'e basınca hiçbir şey olmamalı.
 
 ## 5. Yeni özellikler (5 dk)

@@ -39,6 +39,7 @@ class MainForm : Form
     Settings settings = Settings.Load();
     List<Pkg> all = new List<Pkg>();     // everything winget reported
     List<Pkg> pkgs = new List<Pkg>();    // what the list shows (after Settings)
+    bool checkFailed;                    // winget gave no answer, so "All up to date" would be a guess
     readonly Dictionary<string, string> status = new Dictionary<string, string>();   // by package id
     readonly Dictionary<string, string> details = new Dictionary<string, string>();  // tooltip: raw winget output
     readonly HashSet<string> failed = new HashSet<string>();
@@ -53,10 +54,11 @@ class MainForm : Form
         Text = "Check Updates";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(820, 580);
+        ClientSize = new Size(920, 580);
         MinimumSize = new Size(620, 400);
 
         for (int i = 0; i < 4; i++) list.Columns.Add("", new[] { 280, 130, 130, 250 }[i]);
+        list.Resize += (s, e) => list.Columns[3].Width = -2; // the status fills the rest of the window
         list.DoubleClick += async (s, e) => await UpdateSelected();
         list.ContextMenuStrip = menu;
         menu.Opening += (s, e) => BuildMenu(e);
@@ -78,7 +80,7 @@ class MainForm : Form
         oneBtn.Click += async (s, e) => await UpdateSelected();
         allBtn.Click += async (s, e) =>
         {
-            var todo = pkgs.Where(p => !p.IdTruncated).ToList();
+            var todo = pkgs.Where(p => !p.IdTruncated && !p.Done).ToList();
             if (todo.Count == 0) return;
             if (MessageBox.Show(this, L("confirmMsg", todo.Count), L("confirmTitle"), MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                 await UpdateMany(todo, elevated: false);
@@ -116,7 +118,7 @@ class MainForm : Form
         menu.Items.Clear();
         var p = list.SelectedItems.Count > 0 ? list.SelectedItems[0].Tag as Pkg : null;
         if (p == null || busy) { e.Cancel = true; return; }
-        if (!p.IdTruncated)
+        if (!p.IdTruncated && !p.Done)
         {
             menu.Items.Add(L("menuUpdate"), null, async (s, a) => await UpdateMany(new List<Pkg> { p }, elevated: false));
             menu.Items.Add(L("menuAdmin"), null, async (s, a) => await UpdateMany(new List<Pkg> { p }, elevated: true));
@@ -139,7 +141,8 @@ class MainForm : Form
     async Task Check()
     {
         SetBusy(true, L("checking"));
-        try { all = await Winget.ListUpgrades(); }
+        status.Clear(); failed.Clear(); details.Clear();
+        try { Show(await Winget.ListUpgrades()); }
         catch (Win32Exception) // winget missing
         {
             SetBusy(false, L("noWinget"));
@@ -147,14 +150,20 @@ class MainForm : Form
                 Process.Start(new ProcessStartInfo("ms-windows-store://pdp/?productid=9NBLGGH4NNS1") { UseShellExecute = true });
             return;
         }
-        pkgs = all.Where(settings.Shows).ToList();
         SetBusy(false, null);
+    }
+
+    void Show(List<Pkg> fresh)
+    {
+        checkFailed = fresh == null;
+        all = fresh ?? new List<Pkg>();
+        pkgs = all.Where(settings.Shows).ToList();
     }
 
     async Task UpdateSelected()
     {
         var p = list.SelectedItems.Count > 0 ? list.SelectedItems[0].Tag as Pkg : null;
-        if (p == null || busy) return;
+        if (p == null || p.Done || busy) return;
         if (p.IdTruncated) { MessageBox.Show(this, L("truncatedMsg")); return; }
         await UpdateMany(new List<Pkg> { p }, elevated: false);
     }
@@ -163,7 +172,7 @@ class MainForm : Form
     {
         if (busy) return;
         foreach (var p in todo) { status.Remove(p.Id); failed.Remove(p.Id); details.Remove(p.Id); }
-        var done = new HashSet<string>();
+        todo = todo.OrderBy(p => p.Id == "Microsoft.AppInstaller").ToList(); // winget itself last: its update stops winget
         for (int i = 0; i < todo.Count; i++)
         {
             var p = todo[i];
@@ -174,22 +183,42 @@ class MainForm : Form
             else (code, output) = await Winget.Upgrade(p, pct => BeginInvoke((Action)(() => working[p.Id] = pct)));
             working.Remove(p.Id);
             var f = Errors.Classify(code, output);
-            if (f == Failure.None || f == Failure.Reboot) done.Add(p.Id);
-            if (f == Failure.None) status[p.Id] = L("updated");
+            if (f == Failure.None) status[p.Id] = L("confirming");
             else
             {
                 status[p.Id] = "⚠ " + Errors.Message(f, code);
                 failed.Add(p.Id);
                 var lastLines = output.Replace("\r", "\n").Split('\n').Where(l => l.Trim().Length > 2).Reverse().Take(4).Reverse();
-                details[p.Id] = string.Join("\n", lastLines);
+                details[p.Id] = Errors.Message(f, code) + "\n\n" + string.Join("\n", lastLines);
             }
         }
-        SetBusy(false, null);
-        // re-check, but keep failed rows' messages visible
+        // Ask winget again and believe only that answer. Failed rows keep their message.
         SetBusy(true, L("checking"));
-        all = await Winget.ListUpgrades();
-        pkgs = all.Where(settings.Shows).ToList();
-        foreach (var id in done) status.Remove(id);
+        List<Pkg> fresh = null;
+        try { fresh = await Winget.ListUpgrades(); }
+        catch (Win32Exception) { } // winget can be missing for a moment after its own update
+        foreach (var p in todo)
+        {
+            var outcome = Winget.Confirm(p, fresh);
+            if (failed.Contains(p.Id) && outcome != Outcome.Updated && outcome != Outcome.NewerOut) continue;
+            failed.Remove(p.Id); details.Remove(p.Id); status.Remove(p.Id);
+            if (outcome == Outcome.StillOld)
+            {
+                status[p.Id] = "⚠ " + L("notApplied");
+                details[p.Id] = L("notApplied");
+                failed.Add(p.Id);
+            }
+            else if (outcome != Outcome.NewerOut) // else it is in the new list again, with its next update
+            {
+                p.Done = true;
+                status[p.Id] = L(outcome == Outcome.Updated ? "updated" : "finished");
+                if (!p.VersionKnown) settings.Applied[p.Id] = p.Available;
+                p.Version = p.Available;
+            }
+        }
+        settings.Save();
+        Show(fresh);
+        pkgs.AddRange(todo.Where(p => p.Done));
         SetBusy(false, null);
     }
 
@@ -198,7 +227,8 @@ class MainForm : Form
         busy = on;
         checkBtn.Enabled = oneBtn.Enabled = allBtn.Enabled = settingsBtn.Enabled = !on;
         if (on) spin.Start(); else spin.Stop();
-        titleText = text ?? (pkgs.Count == 0 ? L("allUpToDate") : pkgs.Count == 1 ? L("update1") : L("updates", pkgs.Count));
+        var n = pkgs.Count(p => !p.Done);
+        titleText = text ?? (checkFailed ? L("checkFailed") : n == 0 ? L("allUpToDate") : n == 1 ? L("update1") : L("updates", n));
         Render();
     }
 
@@ -217,10 +247,11 @@ class MainForm : Form
         {
             var p = (Pkg)it.Tag;
             string s;
-            if (working.TryGetValue(p.Id, out var pct)) s = spinner + " " + (pct.HasValue ? Pct(pct.Value) : L("preparing"));
+            if (working.TryGetValue(p.Id, out var pct)) s = spinner + " " + (!pct.HasValue ? L("preparing") : pct >= 100 ? L("installing") : Pct(pct.Value));
             else if (!status.TryGetValue(p.Id, out s)) s = p.IdTruncated ? L("truncated") : L("doubleClick");
+            if (it.SubItems[1].Text != p.Version) it.SubItems[1].Text = p.Version; // changes after an update
             if (it.SubItems[3].Text != s) it.SubItems[3].Text = s;
-            it.ForeColor = failed.Contains(p.Id) ? Color.DarkOrange : SystemColors.WindowText;
+            it.ForeColor = p.Done ? Color.DarkGreen : failed.Contains(p.Id) ? Color.DarkOrange : SystemColors.WindowText;
             it.ToolTipText = details.TryGetValue(p.Id, out var d) ? d : "";
         }
         list.EndUpdate();
@@ -281,7 +312,7 @@ class SettingsForm : Form
         FormClosing += (s, e) =>
         {
             if (DialogResult != DialogResult.OK) return;
-            var r = new Settings { StoreApps = store.Checked, OtherApps = other.Checked, Lang = en.Checked ? "en" : tr.Checked ? "tr" : "system" };
+            var r = new Settings { Applied = current.Applied, StoreApps = store.Checked, OtherApps = other.Checked, Lang = en.Checked ? "en" : tr.Checked ? "tr" : "system" };
             foreach (var item in hidden.CheckedItems) r.Hidden.Add((string)item);
             Result = r;
         };

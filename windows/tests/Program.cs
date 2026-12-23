@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 
 static void Check(bool ok, string what) { if (!ok) throw new Exception("FAIL: " + what); }
@@ -66,6 +67,23 @@ Check(Errors.Classify(unchecked((int)0x8A150101), "") == Failure.InUse, "in use 
 Check(Errors.Classify(unchecked((int)0x800704C7), "") == Failure.Cancelled, "uac cancelled");
 Check(Errors.Classify(1, "Installer failed: Access is denied.") == Failure.NeedsAdmin, "admin text");
 Check(Errors.Classify(1, "weird") == Failure.Other, "other");
+// the codes that were mapped to the wrong reason (winget's returnCodes.md)
+Check(Errors.Classify(unchecked((int)0x8A150105), "") == Failure.Disk && Errors.Classify(unchecked((int)0x8A150104), "") == Failure.Other, "disk full");
+Check(Errors.Classify(unchecked((int)0x8A150107), "") == Failure.Network && Errors.Classify(unchecked((int)0x8A150106), "") == Failure.Other, "no network");
+Check(Errors.Classify(unchecked((int)0x8A15008E), "") == Failure.Reinstall, "other install technology");
+
+// After an update only a new list counts, not the installer's exit code
+Pkg App(string id, string version, string available) => new Pkg { Id = id, Version = version, Available = available, Source = "winget" };
+var zip = App("7zip.7zip", "23.01", "26.01");
+Check(Winget.Confirm(zip, new List<Pkg>()) == Outcome.Updated, "gone from the list = updated");
+Check(Winget.Confirm(zip, new List<Pkg> { App("7zip.7zip", "23.01", "26.01") }) == Outcome.StillOld, "same version = not updated");
+Check(Winget.Confirm(zip, new List<Pkg> { App("7zip.7zip", "26.01", "26.02") }) == Outcome.NewerOut, "new version, even newer one out");
+Check(Winget.Confirm(zip, null) == Outcome.CantTell, "check failed");
+var office = App("Microsoft.Office", "Unknown", "16.1");
+Check(Winget.Confirm(office, new List<Pkg> { office }) == Outcome.CantTell, "unknown version can't be compared");
+var mem = new Settings(); mem.Applied["Microsoft.Office"] = "16.1"; mem = Settings.Parse(mem.Serialize());
+Check(!mem.Shows(office) && mem.Shows(App("Microsoft.Office", "Unknown", "16.2")), "installed version isn't offered again, a newer one is");
+Check(HiddenConsole.PlainText("\x1b[?25l\x1b[2;1H  ██ \x1b[96m12.0 MB\x1b[0m / 48.0 MB\x1b]0;winget\x07") == "  ██ 12.0 MB / 48.0 MB", "console codes");
 
 // Language
 Lang.Choice = "tr"; Check(Lang.L("updates", 3) == "3 güncelleme var" && Lang.Pct(45) == "%45", "turkish");

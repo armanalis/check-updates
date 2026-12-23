@@ -17,11 +17,13 @@ let strings: [String: (en: String, tr: String)] = [
     "updates": ("%d updates available", "%d güncelleme var"),
     "update1": ("1 update available", "1 güncelleme var"),
     "allUpToDate": ("All up to date", "Hepsi güncel"),
+    "checkFailed": ("Couldn't check. Look at your internet connection", "Kontrol edilemedi. İnternet bağlantına bak"),
     "updating": ("Updating %d/%d", "Güncelleniyor %d/%d"),
     "check": ("Check", "Kontrol Et"),
     "updateAll": ("Update All", "Hepsini Güncelle"),
     "update": ("Update", "Güncelle"),
     "preparing": ("Preparing…", "Hazırlanıyor…"),
+    "installing": ("Installing…", "Kuruluyor…"),
     "updated": ("Updated", "Güncellendi"),
     "inAppStore": ("In App Store", "App Store'da"),
     "inApp": ("Update in app", "Uygulamada güncelle"),
@@ -30,8 +32,14 @@ let strings: [String: (en: String, tr: String)] = [
     "confirmTitle": ("Update %d apps?", "%d uygulama güncellensin mi?"),
     "confirmMsg": ("Open apps are closed, updated and reopened. Save any unsaved work first.",
                    "Açık olan uygulamalar kapatılıp güncellendikten sonra yeniden açılır. Kaydedilmemiş işin varsa önce kaydet."),
-    "needsAdmin": ("Needs your Mac password", "Mac şifren gerekiyor"),
-    "tryPassword": ("Try with Password", "Şifreyle Dene"),
+    "needsAdmin": ("Needs an administrator's Mac password", "Yönetici Mac şifresi gerekiyor"),
+    "needsPermission": ("macOS blocked the change. Turn on Check Updates in App Management (already on? Turn it off and on), then retry",
+                        "macOS engelledi. Uygulama Yönetimi'nde Check Updates'i aç (zaten açıksa kapatıp aç), sonra tekrar dene"),
+    "allow": ("Allow…", "İzin Ver…"),
+    "notApplied": ("The installer finished, but the app is still the old version", "Kurulum bitti ama uygulama hâlâ eski sürüm"),
+    "needsBrew": ("Homebrew is not installed, so Update only opens each app's own page.",
+                  "Homebrew yüklü değil; bu yüzden Güncelle sadece uygulamanın kendi sayfasını açar."),
+    "getBrew": ("Get Homebrew", "Homebrew'u kur"),
     "couldNotQuit": ("Couldn't quit the app. Close it and retry.", "Uygulama kapatılamadı. Kapatıp tekrar dene."),
     "network": ("No internet connection", "İnternet bağlantısı yok"),
     "cancelled": ("Password was not entered", "Şifre girilmedi"),
@@ -75,21 +83,30 @@ enum Source { case appStore, web, sparkle, unknown
 struct AppInfo: Identifiable {
     let id = UUID()
     let name: String, url: URL, bundleID: String
-    let version: String, build: String
+    var version: String, build: String
     let isMAS: Bool, feedURL: String?
-    var latest: String? = nil
+    var latest: String? = nil // catalog versions keep their second part: "1.101.68.0,201.68"
     var source = Source.unknown
     var link: URL? = nil
-    var caskURL: URL? = nil
-    var cask: String? = nil // Homebrew token, lets "Update" install the new version itself
+    var cask: Cask? = nil // set only when Homebrew can safely install the new version over this app
+    var applied = false // we already installed exactly this catalog version (see Checker.landed)
     var sources: [String: String] = [:] // every version found, by source name (for --audit)
+
+    var latestText: String { latest?.split(separator: ",").first.map(String.init) ?? "—" }
+    /// What "applied" remembers: this app on disk = that catalog version.
+    var stamp: String { "\(version)|\(build)|\(latest ?? "")" }
 
     // shortcut: an app whose short version lacks a patch number (e.g. "1.2" + build "500") can hide a "1.2.1" update; fine for real-world apps.
     var hasUpdate: Bool {
-        guard let l = latest else { return false }
+        guard let l = latest, !applied else { return false }
         // the App Store reports the same short version the app shows, so the build number must not count
         // (Excel: 16.115 + build 16.115.26110837 would hide store version 16.115.2)
         if source == .appStore { return isNewer(l, than: version) }
+        // Brave puts the Chromium number first ("159.1.101.67", catalog "1.101.68.0,201.68"), so it always looks newer
+        // than the catalog. The catalog's second number has the same form as the app's build number: compare those.
+        let parts = l.split(separator: ",").map(String.init)
+        if parts.count > 1, isNewer(version, than: l), versionParts(build).count > 1,
+           versionParts(parts[1]).count == versionParts(build).count { return isNewer(parts[1], than: build) }
         var installed = [version, "\(version).\(build)"]
         // some apps keep the full version only in the build number (Opera: "140.0" + "140.0.6074.36")
         // only when the build extends the short version ("140.0" → "140.0.6074.36"), not Prime Video's "10.157" + "10.15700.144"
@@ -138,60 +155,121 @@ func scanApps() -> [AppInfo] {
             }
         }
     }
-    return bundles.compactMap { url in
-        // read the plist from disk: Bundle(url:) caches it, so a just-updated app would still show its old version
-        guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
-              let id = info["CFBundleIdentifier"] as? String else { return nil }
-        let isMAS = fm.fileExists(atPath: url.appendingPathComponent("Contents/_MASReceipt").path)
-        if id.hasPrefix("com.apple.") && !isMAS { return nil } // system apps update with macOS
-        if id == Bundle.main.bundleIdentifier { return nil } // not ourselves
-        return AppInfo(
-            name: url.deletingPathExtension().lastPathComponent, url: url, bundleID: id,
-            version: info["CFBundleShortVersionString"] as? String ?? "?",
-            build: info["CFBundleVersion"] as? String ?? "0",
-            isMAS: isMAS, feedURL: info["SUFeedURL"] as? String)
-    }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    return bundles.compactMap(readApp).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+}
+
+func readApp(_ url: URL) -> AppInfo? {
+    // read the plist from disk: Bundle(url:) caches it, so a just-updated app would still show its old version
+    guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+          let id = info["CFBundleIdentifier"] as? String else { return nil }
+    let isMAS = FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/_MASReceipt").path)
+    if id.hasPrefix("com.apple.") && !isMAS { return nil } // system apps update with macOS
+    if id == Bundle.main.bundleIdentifier { return nil } // not ourselves
+    return AppInfo(
+        name: url.deletingPathExtension().lastPathComponent, url: url, bundleID: id,
+        version: info["CFBundleShortVersionString"] as? String ?? "?",
+        build: info["CFBundleVersion"] as? String ?? "0",
+        isMAS: isMAS, feedURL: info["SUFeedURL"] as? String)
 }
 
 // MARK: - Update sources
 
-struct Cask { let token: String, version: String, homepage: URL?, url: URL? }
+/// No cache: an old saved answer would hide a new version.
+let web: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.urlCache = nil
+    c.timeoutIntervalForRequest = 30
+    return URLSession(configuration: c)
+}()
 
-/// Homebrew's public cask index knows the latest version of ~7000 Mac apps, keyed here by "WhatsApp.app".
+struct Cask {
+    let token: String, version: String, homepage: URL?, url: URL?
+    let disabled: Bool // Homebrew refuses to install it
+    let text: String // lowercased install/uninstall steps; they name the bundle IDs of the app
+}
+
+/// The catalog lists other versions for other Macs under keys like "sequoia" (Intel) and "arm64_sequoia".
+let thisMac: String = {
+    let name = [13: "ventura", 14: "sonoma", 15: "sequoia", 26: "tahoe", 27: "golden_gate"][ProcessInfo.processInfo.operatingSystemVersion.majorVersion]
+    #if arch(arm64)
+    return "arm64_" + (name ?? "")
+    #else
+    return name ?? ""
+    #endif
+}()
+
+/// False = this version needs a newer macOS or another processor, so the update could never succeed here.
+func runsHere(_ needs: [String: Any]?) -> Bool {
+    let macOS = (needs?["macos"] as? [String: [String]])?[">="]?.first.flatMap { versionParts($0).first } ?? 0
+    let chips = (needs?["arch"] as? [[String: Any]])?.compactMap { $0["type"] as? String } ?? []
+    return macOS <= ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        && (chips.isEmpty || chips.contains(thisMac.hasPrefix("arm64") ? "arm" : "intel"))
+}
+
+/// "Microsoft Excel" → "microsoft-excel", the usual form of a cask name.
+func slug(_ name: String) -> String { name.lowercased().replacingOccurrences(of: " ", with: "-") }
+
+/// Homebrew's public cask index knows the latest version of ~7000 Mac apps. Returns the casks that can belong to
+/// these apps, keyed by "WhatsApp.app" and by cask name. nil = the index could not be loaded.
 // shortcut: downloads the ~20 MB index on every check; cache it on disk if checks become frequent.
-func loadCasks() async -> [String: Cask] {
-    guard let (data, _) = try? await URLSession.shared.data(from: URL(string: "https://formulae.brew.sh/api/cask.json")!),
-          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [:] }
-    var out: [String: Cask] = [:], fromPkg: [String: Cask] = [:]
+func loadCasks(for apps: [AppInfo]) async -> [String: [Cask]]? {
+    guard let (data, _) = try? await web.data(from: URL(string: "https://formulae.brew.sh/api/cask.json")!),
+          let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+    return caskIndex(list, wanted: Set(apps.flatMap { [$0.url.lastPathComponent, slug($0.name)] }))
+}
+
+func caskIndex(_ list: [[String: Any]], wanted: Set<String>) -> [String: [Cask]] {
+    var out: [String: [Cask]] = [:], fromPkg: [String: [Cask]] = [:]
     for c in list {
-        guard let token = c["token"] as? String, let version = c["version"] as? String, version != "latest" else { continue }
-        let isVariant = token.contains("@") // "whatsapp@beta" must not override "whatsapp"
-        let cask = Cask(token: token, version: version, homepage: (c["homepage"] as? String).flatMap(URL.init(string:)), url: (c["url"] as? String).flatMap(URL.init(string:)))
+        let here = (c["variations"] as? [String: [String: Any]])?[thisMac]
+        guard let token = c["token"] as? String, let version = (here?["version"] ?? c["version"]) as? String, version != "latest",
+              runsHere((here?["depends_on"] ?? c["depends_on"]) as? [String: Any]) else { continue }
+        var names = Set<String>(), pkgNames = Set<String>()
         for art in c["artifacts"] as? [[String: Any]] ?? [] {
-            for app in art["app"] as? [Any] ?? [] {
-                guard let name = app as? String else { continue }
-                if !isVariant || out[name] == nil { out[name] = cask }
+            // "target" is the name after the install: telegram-desktop puts its Telegram.app at "Telegram Desktop.app"
+            if let app = (art["app"] as? [Any])?.first as? String {
+                names.insert(((art["target"] as? String ?? app) as NSString).lastPathComponent)
             }
             // pkg installers (Zoom, Teams) have no "app" entry, but their uninstall step names the app they put in /Applications
             for key in ["uninstall", "zap"] {
                 for step in art[key] as? [[String: Any]] ?? [] {
                     let deletes = (step["delete"] as? [String]) ?? (step["delete"] as? String).map { [$0] } ?? []
                     for path in deletes where path.hasPrefix("/Applications/") && path.hasSuffix(".app") && !path.contains("*") {
-                        let name = String(path.dropFirst("/Applications/".count))
-                        if !name.contains("/"), !isVariant || fromPkg[name] == nil { fromPkg[name] = cask }
+                        pkgNames.insert(String(path.dropFirst("/Applications/".count)))
                     }
                 }
             }
         }
+        guard wanted.contains(token) || !wanted.isDisjoint(with: names.union(pkgNames)) else { continue }
+        let steps = (try? JSONSerialization.data(withJSONObject: c["artifacts"] ?? [])) ?? Data()
+        let cask = Cask(token: token, version: version, homepage: (c["homepage"] as? String).flatMap(URL.init(string:)),
+                        url: ((here?["url"] ?? c["url"]) as? String).flatMap(URL.init(string:)),
+                        disabled: c["disabled"] as? Bool ?? false, text: String(decoding: steps, as: UTF8.self).lowercased())
+        out[token, default: []].append(cask)
+        for n in names { out[n, default: []].append(cask) }
+        for n in pkgNames { fromPkg[n, default: []].append(cask) }
     }
     return out.merging(fromPkg) { app, _ in app } // a real "app" entry wins over an uninstall path
+}
+
+/// Picks the catalog entry for an installed app. A name is not proof: Telegram.app is in two casks, and an app you made
+/// yourself can have the name of a stranger's app. "safe" = brew installed it, or the cask names this app's bundle ID.
+func pickCask(_ app: AppInfo, _ index: [String: [Cask]], inBrew: (String) -> Bool = { inCaskroom($0) }) -> (cask: Cask, safe: Bool)? {
+    let token = slug(app.name), id = app.bundleID.lowercased()
+    func score(_ c: Cask) -> [Int] {
+        [inBrew(c.token) ? 1 : 0, c.text.contains(id) ? 1 : 0, c.token == token ? 1 : 0, c.token.contains("@") ? 0 : 1, -c.token.count]
+    }
+    // by cask name only with proof: Excel's own cask lists no app file, only the Office suites do
+    let found = (index[app.url.lastPathComponent] ?? []) + (index[token] ?? []).filter { $0.text.contains(id) }
+    guard let best = found.max(by: { score($0).lexicographicallyPrecedes(score($1)) }) else { return nil }
+    return (best, !best.disabled && (inBrew(best.token) || best.text.contains(id)))
 }
 
 func appStoreLatest(_ bundleID: String) async -> (String, URL?)? {
     let country = Locale.current.region?.identifier ?? "US"
     var comps = URLComponents(string: "https://itunes.apple.com/lookup")!
     comps.queryItems = [.init(name: "bundleId", value: bundleID), .init(name: "country", value: country)]
-    guard let (data, _) = try? await URLSession.shared.data(from: comps.url!),
+    guard let (data, _) = try? await web.data(from: comps.url!),
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let r = (json["results"] as? [[String: Any]])?.first,
           let v = r["version"] as? String else { return nil }
@@ -209,7 +287,7 @@ func appStoreLatest(_ bundleID: String) async -> (String, URL?)? {
 // shortcut: reads the version history on the App Store web page; if Apple changes that HTML we fall back to the lookup version.
 func macStoreVersion(id: Int, country: String) async -> String? {
     guard let url = URL(string: "https://apps.apple.com/\(country.lowercased())/app/id\(id)?platform=mac"),
-          let (data, _) = try? await URLSession.shared.data(from: url),
+          let (data, _) = try? await web.data(from: url),
           let html = String(data: data, encoding: .utf8) else { return nil }
     let re = try! NSRegularExpression(pattern: #">(?:Version |Sürüm )?(\d+(?:\.\d+)+)</span>\s*<time"#)
     let found = re.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap {
@@ -221,7 +299,7 @@ func macStoreVersion(id: Int, country: String) async -> String? {
 /// Sparkle is the updater most non-App-Store Mac apps use; its feed lists released versions.
 // shortcut: ignores Sparkle beta channels, so an app might report a beta as "latest".
 func sparkleLatest(_ feed: String) async -> String? {
-    guard let url = URL(string: feed), let (data, _) = try? await URLSession.shared.data(from: url),
+    guard let url = URL(string: feed), let (data, _) = try? await web.data(from: url),
           let text = String(data: data, encoding: .utf8) else { return nil }
     return sparkleLatest(xml: text)
 }
@@ -299,7 +377,7 @@ func feedCandidates(in appURL: URL) -> [String] {
 
 /// Finds a Sparkle feed even when the app keeps it out of Info.plist (WhatsApp, Ghostty) and remembers the answer
 /// per app version, so each app's files are only read once.
-func discoverFeed(_ app: AppInfo) async -> String? {
+func discoverFeed(_ app: AppInfo, online: Bool) async -> String? {
     let key = "feed2.\(app.bundleID).\(app.version)"
     if let cached = UserDefaults.standard.string(forKey: key) { return cached.isEmpty ? nil : cached }
     let candidates = await Task.detached(priority: .utility) { feedCandidates(in: app.url) }.value
@@ -309,7 +387,7 @@ func discoverFeed(_ app: AppInfo) async -> String? {
         if let v = await sparkleLatest(url), let new = versionParts(v).first, let old = versionParts(app.version).first,
            (old...old + 2).contains(new) { found = url; break }
     }
-    UserDefaults.standard.set(found ?? "", forKey: key)
+    if found != nil || online { UserDefaults.standard.set(found ?? "", forKey: key) } // offline proves nothing
     return found
 }
 
@@ -332,14 +410,15 @@ func electronFeedURL(yml: String) -> URL? {
 func electronLatest(_ app: AppInfo) async -> String? {
     guard let yml = try? String(contentsOf: app.url.appendingPathComponent("Contents/Resources/app-update.yml"), encoding: .utf8),
           let url = electronFeedURL(yml: yml),
-          let (data, resp) = try? await URLSession.shared.data(from: url), (resp as? HTTPURLResponse)?.statusCode == 200,
+          let (data, resp) = try? await web.data(from: url), (resp as? HTTPURLResponse)?.statusCode == 200,
           let text = String(data: data, encoding: .utf8),
           let line = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("version:") }) else { return nil }
     return line.dropFirst("version:".count).trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
 }
 
-func check(_ app: AppInfo, casks: [String: Cask]) async -> AppInfo {
+func check(_ app: AppInfo, casks: [String: [Cask]]) async -> AppInfo {
     var a = app
+    guard !versionParts(a.version).isEmpty else { return a } // no version of its own (Steam): "up to date" would be a guess
     if a.isMAS {
         if let (v, link) = await appStoreLatest(a.bundleID) {
             (a.latest, a.source, a.link) = (v, .appStore, link)
@@ -347,21 +426,22 @@ func check(_ app: AppInfo, casks: [String: Cask]) async -> AppInfo {
         }
         return a
     }
-    if let c = casks[a.url.lastPathComponent] {
-        (a.latest, a.source, a.link, a.cask, a.caskURL) = (c.version.split(separator: ",").first.map(String.init), .web, c.homepage, c.token, c.url)
-        a.sources["Homebrew"] = a.latest
+    if let (c, safe) = pickCask(a, casks) {
+        (a.latest, a.source, a.link, a.cask) = (c.version, .web, c.homepage, safe ? c : nil)
+        a.sources["Homebrew"] = a.latestText
     }
     // Homebrew's catalog can lag an app's own updater by days (WhatsApp: brew 26.46.21, app 26.47.12),
     // so also ask the app itself and keep whichever is newer.
     var own: String?
     if let feed = a.feedURL, let v = await sparkleLatest(feed) { own = v; a.sources["Sparkle (Info.plist)"] = v }
-    else if let feed = await discoverFeed(a), let v = await sparkleLatest(feed) { own = v; a.sources["Sparkle (found in app)"] = v }
+    else if let feed = await discoverFeed(a, online: !casks.isEmpty), let v = await sparkleLatest(feed) { own = v; a.sources["Sparkle (found in app)"] = v }
     if own == nil, let v = await electronLatest(a) { own = v; a.sources["Electron app-update.yml"] = v }
     if let v = own, a.latest.map({ isNewer(v, than: $0) }) ?? true {
         a.latest = v
         a.source = .sparkle
         a.cask = nil // brew would install its older version; the app's own updater gets the new one
     }
+    a.applied = UserDefaults.standard.string(forKey: "applied." + a.bundleID) == a.stamp
     return a
 }
 
@@ -383,38 +463,40 @@ func brewPath() -> String? {
     ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-final class LogBox: @unchecked Sendable {
-    private let lock = NSLock(); private var buf = ""
-    func append(_ s: String) { lock.lock(); buf += s; lock.unlock() }
-    var text: String { lock.lock(); defer { lock.unlock() }; return buf }
+/// Homebrew's own record: <prefix>/Caskroom/<cask>/<version> exists when brew installed that cask (and version).
+func inCaskroom(_ token: String, version: String = "") -> Bool {
+    guard let brew = brewPath() else { return false }
+    let prefix = (brew as NSString).deletingLastPathComponent + "/.."
+    return FileManager.default.fileExists(atPath: "\(prefix)/Caskroom/\(token)/\(version)")
 }
 
 func runBrew(_ args: [String], askpass: String? = nil) async -> (ok: Bool, log: String) {
     guard let brew = brewPath() else { return (false, "Homebrew not found") }
-    return await withCheckedContinuation { cont in
+    // a file, not a pipe: brew leaves helpers running that can hold a pipe open, and the last (error) lines could get lost
+    let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("check-updates-brew-\(UUID().uuidString).log")
+    FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    defer { try? FileManager.default.removeItem(at: logURL) }
+    let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
         let p = Process()
         p.executableURL = URL(fileURLWithPath: brew)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
+        // updateList refreshes the index once, before the first app
         env["HOMEBREW_NO_AUTO_UPDATE"] = "1"; env["HOMEBREW_NO_ENV_HINTS"] = "1"; env["NONINTERACTIVE"] = "1"
         if let askpass { env["SUDO_ASKPASS"] = askpass } // brew then runs `sudo -A`, which asks via this helper
         p.environment = env
-        let pipe = Pipe(), log = LogBox()
-        p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
-        // drain continuously so a chatty brew can't block on a full pipe
-        pipe.fileHandleForReading.readabilityHandler = { log.append(String(decoding: $0.availableData, as: UTF8.self)) }
-        p.terminationHandler = { p in
-            pipe.fileHandleForReading.readabilityHandler = nil
-            cont.resume(returning: (p.terminationStatus == 0, log.text))
-        }
-        do { try p.run() } catch { cont.resume(returning: (false, error.localizedDescription)) }
+        let out = FileHandle(forWritingAtPath: logURL.path)
+        p.standardOutput = out; p.standardError = out; p.standardInput = FileHandle.nullDevice
+        p.terminationHandler = { cont.resume(returning: $0.terminationStatus == 0) }
+        do { try p.run() } catch { cont.resume(returning: false) }
     }
+    return (ok, String(decoding: (try? Data(contentsOf: logURL)) ?? Data(), as: UTF8.self))
 }
 
 func downloadSize(_ url: URL?) async -> Double? {
     guard let url else { return nil }
     var req = URLRequest(url: url); req.httpMethod = "HEAD"
-    guard let (_, resp) = try? await URLSession.shared.data(for: req), resp.expectedContentLength > 0 else { return nil }
+    guard let (_, resp) = try? await web.data(for: req), resp.expectedContentLength > 0 else { return nil }
     return Double(resp.expectedContentLength)
 }
 
@@ -427,6 +509,20 @@ func percent(cache: String, total: Double?) -> Double? {
     guard let total else { return nil }
     if let part = fileSize(cache + ".incomplete") { return min(99, part / total * 100) }
     return fileSize(cache) != nil ? 100 : nil
+}
+
+/// Identity of the app's Info.plist on disk. It changes when an installer puts new files there, even for the same version.
+func fileID(_ app: URL) -> UInt64? {
+    (try? FileManager.default.attributesOfItem(atPath: app.path + "/Contents/Info.plist")[.systemFileNumber] as? NSNumber)?.uint64Value
+}
+
+/// macOS blocks changes to other apps until the user allows them in Privacy & Security → App Management.
+/// Writing a test file (Homebrew does the same) shows that prompt and gives the answer before any app is closed.
+func changeAllowed(_ app: URL) -> Bool {
+    let path = app.path + "/.check-updates-write-test"
+    let fd = open(path, O_CREAT | O_WRONLY, 0o600)
+    if fd >= 0 { close(fd); unlink(path); return true }
+    return errno != EPERM // EACCES only means "owned by root": sudo handles that
 }
 
 /// Politely quits an app (it can still ask to save). Never force-kills, to avoid losing unsaved work.
@@ -456,29 +552,32 @@ func makeAskpass(appName: String) -> String? {
 }
 
 enum Failure: Equatable {
-    case needsAdmin, couldNotQuit, network, cancelled, other(String)
+    case needsAdmin, needsPermission, couldNotQuit, network, cancelled, notApplied, other(String)
     var message: String {
         switch self {
         case .needsAdmin: L("needsAdmin")
+        case .needsPermission: L("needsPermission")
         case .couldNotQuit: L("couldNotQuit")
         case .network: L("network")
         case .cancelled: L("cancelled")
+        case .notApplied: L("notApplied")
         case .other(let s): s.isEmpty ? L("failed") : L("failed") + ": " + s
         }
     }
 }
 
 /// Turns brew's log into a reason the user can act on.
-func classify(_ log: String, usedPassword: Bool) -> Failure {
+func classify(_ log: String) -> Failure {
     let l = log.lowercased()
-    if usedPassword && (l.contains("user canceled") || l.contains("no password was provided") || l.contains("-128")) { return .cancelled }
-    if l.contains("a terminal is required") || l.contains("password is required") || l.contains("permission denied") { return .needsAdmin }
-    if l.contains("could not resolve host") || l.contains("curl: (6)") || l.contains("curl: (7)") || l.contains("network is unreachable") { return .network }
+    if l.contains("app management") { return .needsPermission }
+    if l.contains("(-128)") || l.contains("no password was provided") { return .cancelled } // -128 = Cancel in the password dialog
+    if ["a terminal is required", "password is required", "incorrect password", "not in the sudoers", "permission denied"].contains(where: l.contains) { return .needsAdmin }
+    if ["could not resolve host", "curl: (6)", "curl: (7)", "curl: (28)", "network is unreachable"].contains(where: l.contains) { return .network }
     let err = log.split(whereSeparator: \.isNewline).last { $0.contains("Error:") }
     return .other(err.map { String($0).replacingOccurrences(of: "Error: ", with: "") } ?? "")
 }
 
-enum UpdateState { case working(Double?), updated, inAppStore, inApp, failed(Failure) }
+enum UpdateState { case working(Double?), installing, updated, inAppStore, inApp, failed(Failure) }
 
 // MARK: - UI
 
@@ -486,6 +585,7 @@ enum UpdateState { case working(Double?), updated, inAppStore, inApp, failed(Fai
     @Published var installed: [AppInfo] = [] // everything found, for Settings
     @Published var apps: [AppInfo] = []      // what the main list shows
     @Published var busy = false
+    @Published var offline = false // no answer from any source, so "All up to date" would be a guess
     @Published var state: [String: UpdateState] = [:] // by bundle ID, so it survives a re-check
     @Published var updating: (done: Int, total: Int)?
 
@@ -496,15 +596,16 @@ enum UpdateState { case working(Double?), updated, inAppStore, inApp, failed(Fai
         let ignored = Pref.ignored
         let wanted = scanned.filter { !ignored.contains($0.bundleID) && ($0.isMAS ? Pref.checkMAS : Pref.checkWeb) }
         apps = wanted
-        let casks = Pref.checkWeb ? await loadCasks() : [:]
+        let casks = Pref.checkWeb ? await loadCasks(for: wanted) : [:]
         let showUnknown = Pref.showUnknown
         apps = await withTaskGroup(of: AppInfo.self) { group in
-            for app in wanted { group.addTask { await check(app, casks: casks) } }
+            for app in wanted { group.addTask { await check(app, casks: casks ?? [:]) } }
             var done: [AppInfo] = []
             for await a in group { done.append(a) }
             return done
         }
-        .filter { showUnknown || $0.latest != nil }
+        offline = casks == nil || (!apps.isEmpty && apps.allSatisfy { $0.latest == nil })
+        apps = apps.filter { showUnknown || $0.latest != nil }
         .sorted { (rank($0), $0.name.lowercased()) < (rank($1), $1.name.lowercased()) }
         busy = false
     }
@@ -524,18 +625,26 @@ enum UpdateState { case working(Double?), updated, inAppStore, inApp, failed(Fai
         state[app.bundleID] = nil
     }
 
-    func updateList(_ list: [AppInfo], withPassword: Bool = false) async {
+    func updateList(_ list: [AppInfo]) async {
         guard updating == nil else { return }
         list.forEach { state[$0.bundleID] = nil }
         updating = (0, list.count)
-        var openedStore = false
+        var openedStore = false, indexIsFresh = false
         for (i, app) in list.enumerated() {
             if app.source == .appStore {
                 // App Store apps can only be updated by the App Store itself
                 if !openedStore { NSWorkspace.shared.open(URL(string: "macappstore://showUpdatesPage")!); openedStore = true }
                 state[app.bundleID] = .inAppStore
             } else if let cask = app.cask, brewPath() != nil {
-                await brewUpdate(app, cask: cask, withPassword: withPassword)
+                state[app.bundleID] = .working(nil)
+                if !changeAllowed(app.url) {
+                    state[app.bundleID] = .failed(.needsPermission)
+                } else {
+                    // brew installs from its own saved copy of the index. With an old copy it finds nothing newer, installs
+                    // nothing, and still reports success. If this fails (offline), the download reports the reason.
+                    if !indexIsFresh { _ = await runBrew(["update"]); indexIsFresh = true }
+                    await brewUpdate(app, cask)
+                }
             } else {
                 NSWorkspace.shared.open(app.url) // the app's own updater takes over
                 if let link = app.link { NSWorkspace.shared.open(link) }
@@ -547,30 +656,66 @@ enum UpdateState { case working(Double?), updated, inAppStore, inApp, failed(Fai
         await run()
     }
 
-    private func brewUpdate(_ app: AppInfo, cask: String, withPassword: Bool) async {
+    private func brewUpdate(_ app: AppInfo, _ cask: Cask) async {
         let id = app.bundleID
-        state[id] = .working(nil)
-        let q = await quitApp(id)
-        guard q.ok else { state[id] = .failed(.couldNotQuit); return }
-        let cache = (await runBrew(["--cache", "--cask", cask])).log.trimmingCharacters(in: .whitespacesAndNewlines)
-        let total = await downloadSize(app.caskURL)
+        // Download first: the app stays open until the new version is ready, and a failed download closes nothing.
+        let cache = (await runBrew(["--cache", "--cask", cask.token])).log.trimmingCharacters(in: .whitespacesAndNewlines)
+        let total = await downloadSize(cask.url)
         let poller = Task { @MainActor in
             while !Task.isCancelled {
                 if let pct = percent(cache: cache, total: total) { state[id] = .working(pct) }
                 try? await Task.sleep(for: .milliseconds(300))
             }
         }
-        // Apps owned by root (pkg installs like Zoom, Teams, Shottr) always need the password, so ask right away
-        // instead of failing first and making the user press "Try with Password".
-        let owner = (try? FileManager.default.attributesOfItem(atPath: app.url.path)[.ownerAccountID] as? NSNumber)?.uint32Value
-        let needsPassword = withPassword || (owner != nil && owner != getuid())
-        // --force replaces the existing app even if it was installed by hand; settings in ~/Library are kept.
-        let askpass = needsPassword ? makeAskpass(appName: app.name) : nil
-        let (ok, log) = await runBrew(["install", "--cask", "--force", cask], askpass: askpass)
+        let (fetched, log) = await runBrew(["fetch", "--cask", cask.token])
         poller.cancel()
-        if let askpass { try? FileManager.default.removeItem(atPath: askpass) }
-        state[id] = ok ? .updated : .failed(classify(log, usedPassword: needsPassword))
-        if q.wasRunning { NSWorkspace.shared.open(app.url) }
+        guard fetched else { state[id] = .failed(classify(log)); return }
+
+        state[id] = .installing
+        let q = await quitApp(id)
+        guard q.ok else { state[id] = .failed(.couldNotQuit); return }
+        state[id] = await install(app, cask)
+        if q.wasRunning {
+            // not open(url): that waits (and freezes the window) while macOS asks about a newly downloaded app
+            let quietly = NSWorkspace.OpenConfiguration()
+            quietly.activates = false
+            NSWorkspace.shared.openApplication(at: app.url, configuration: quietly, completionHandler: nil)
+        }
+    }
+
+    private func install(_ app: AppInfo, _ cask: Cask) async -> UpdateState {
+        // the dialog appears only if brew needs sudo (apps owned by root, pkg installers: Zoom, Teams)
+        let askpass = makeAskpass(appName: app.name)
+        defer { if let askpass { try? FileManager.default.removeItem(atPath: askpass) } }
+        let before = fileID(app.url)
+        let folder = app.url.deletingLastPathComponent().path
+        let place = folder == "/Applications" ? [] : ["--appdir=" + folder] // else brew adds a second copy in /Applications
+        // --force replaces the existing app even if it was installed by hand; settings in ~/Library are kept.
+        // "install" upgrades an app that brew knows and keeps its macOS approval, but does nothing (and reports success)
+        // when brew's own record is wrong. "reinstall" always replaces the files.
+        for command in ["install", "reinstall"] {
+            let (ok, log) = await runBrew([command, "--cask", "--force"] + place + [cask.token], askpass: askpass)
+            guard ok else { return .failed(classify(log)) }
+            if landed(app, cask, before: before) { return .updated }
+        }
+        return .failed(.notApplied)
+    }
+
+    /// True only when the new version is really on disk: an installer's "success" is not proof.
+    private func landed(_ app: AppInfo, _ cask: Cask, before: UInt64?) -> Bool {
+        guard var now = readApp(app.url) else { return false }
+        (now.latest, now.source) = (app.latest, app.source)
+        if now.hasUpdate {
+            // Some apps number themselves differently from the catalog (Android Studio "2026.2", catalog "2026.2.3.7").
+            // New files plus brew's record of exactly this version prove the install; remember it, or it is offered forever.
+            guard fileID(app.url) != before, inCaskroom(cask.token, version: cask.version) else { return false }
+            now.applied = true
+            UserDefaults.standard.set(now.stamp, forKey: "applied." + app.bundleID)
+        }
+        if let i = apps.firstIndex(where: { $0.id == app.id }) {
+            (apps[i].version, apps[i].build, apps[i].applied) = (now.version, now.build, now.applied)
+        }
+        return true
     }
 }
 
@@ -590,6 +735,7 @@ struct ContentView: View {
                     Text(L("updating", u.done, u.total)).font(.title2.bold())
                 } else {
                     Text(checker.busy ? L("checking")
+                         : checker.offline ? L("checkFailed")
                          : pending.isEmpty ? L("allUpToDate")
                          : pending.count == 1 ? L("update1") : L("updates", pending.count)).font(.title2.bold())
                     if checker.busy { ProgressView().controlSize(.small) }
@@ -600,7 +746,7 @@ struct ContentView: View {
                     Link("github.com/armanalis/check-updates", destination: repoURL)
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button(L("check")) { Task { await checker.run() } }
+                        Button(L("check")) { checker.state = [:]; Task { await checker.run() } }
                             .keyboardShortcut("r").disabled(locked)
                         Button(L("updateAll")) { confirmAll = true }
                             .buttonStyle(.borderedProminent).disabled(locked || pending.isEmpty)
@@ -609,14 +755,20 @@ struct ContentView: View {
                     }
                 }
             }.padding()
+            if brewPath() == nil, pending.contains(where: { $0.cask != nil }) {
+                HStack {
+                    Text(L("needsBrew")).foregroundStyle(.secondary)
+                    Link(L("getBrew"), destination: URL(string: "https://brew.sh")!)
+                }.font(.callout).padding([.horizontal, .bottom])
+            }
             List(checker.apps) { app in
                 HStack(spacing: 10) {
                     Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path)).resizable().frame(width: 32, height: 32)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(app.name).font(.headline)
-                        Text("\(app.version)  →  \(app.latest ?? "—")  ·  \(app.source.label)")
+                        Text("\(app.version)  →  \(app.latestText)  ·  \(app.source.label)")
                             .font(.caption).foregroundStyle(.secondary)
-                        if case .failed(let f) = checker.state[app.bundleID] {
+                        if case .failed(let f) = checker.state[app.bundleID], app.hasUpdate {
                             Label(f.message, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption).foregroundStyle(.orange).lineLimit(2)
                         }
@@ -625,6 +777,7 @@ struct ContentView: View {
                     status(app, locked: locked)
                 }
                 .padding(.vertical, 2)
+                .alignmentGuide(.listRowSeparatorLeading) { _ in 42 } // else the line starts at the last label ("Updated")
                 .contextMenu {
                     Button(L("hide")) { checker.hide(app) }.disabled(locked)
                 }
@@ -672,23 +825,27 @@ struct ContentView: View {
                 ProgressView().controlSize(.small)
                 Text(pct.map(pctText) ?? L("preparing")).monospacedDigit().frame(minWidth: 44, alignment: .trailing)
             }
-        case .updated where app.hasUpdate:
+        case .installing:
+            HStack(spacing: 6) { ProgressView().controlSize(.small); Text(L("installing")) }
+        case .updated where !app.hasUpdate:
             Label(L("updated"), systemImage: "checkmark").foregroundStyle(.secondary)
         case .inAppStore where app.hasUpdate:
             Label(L("inAppStore"), systemImage: "arrow.up.forward.app").foregroundStyle(.secondary)
         case .inApp where app.hasUpdate:
             Label(L("inApp"), systemImage: "arrow.up.forward.app").foregroundStyle(.secondary)
-        case .failed(let f):
+        case .failed(let f) where app.hasUpdate:
             HStack(spacing: 6) {
                 Button(L("hideShort")) { checker.hide(app) }
                     .help(L("hideHelp")).disabled(locked)
-                if let link = app.link, f != .needsAdmin {
+                if f == .needsPermission {
+                    Button(L("allow")) {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles")!)
+                    }
+                } else if let link = app.link {
                     Button(L("openSite")) { NSWorkspace.shared.open(link) }
                 }
-                Button(f == .needsAdmin || f == .cancelled ? L("tryPassword") : L("retry")) {
-                    Task { await checker.updateList([app], withPassword: f == .needsAdmin || f == .cancelled) }
-                }
-                .buttonStyle(.borderedProminent).disabled(locked)
+                Button(L("retry")) { Task { await checker.updateList([app]) } }
+                    .buttonStyle(.borderedProminent).disabled(locked)
             }
         default:
             if app.hasUpdate {
@@ -770,7 +927,7 @@ struct SettingsView: View {
                     let vals = Set(a.sources.values.map { versionParts($0) })
                     let flag = a.sources.isEmpty ? "NONE    " : vals.count > 1 ? "DIFFER  " : a.sources.count == 1 ? "1 source" : "agree   "
                     let detail = a.sources.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "  ")
-                    print(flag, a.hasUpdate ? "⬆️" : "  ", a.name, a.version, "→", a.latest ?? "-", " |", detail)
+                    print(flag, a.hasUpdate ? "⬆️" : "  ", a.name, a.version, "→", a.latestText, " |", detail)
                 }
                 exit(0)
             }
@@ -779,7 +936,7 @@ struct SettingsView: View {
         if CommandLine.arguments.contains("--list") { // terminal output, for debugging
             Task { @MainActor in
                 let c = Checker(); await c.run()
-                for a in c.apps { print(a.hasUpdate ? "⬆️" : "  ", a.name, a.version, "->", a.latest ?? "-", "(\(a.source.label))") }
+                for a in c.apps { print(a.hasUpdate ? "⬆️" : "  ", a.name, a.version, "->", a.latestText, "(\(a.source.label))") }
                 exit(0)
             }
             RunLoop.main.run()
@@ -788,10 +945,10 @@ struct SettingsView: View {
             let name = CommandLine.arguments[i + 1]
             Task { @MainActor in
                 let c = Checker(); await c.run()
-                guard let app = c.apps.first(where: { $0.name == name }) else { print("not found"); exit(1) }
+                guard let app = c.apps.first(where: { $0.name == name || $0.url.path == name }) else { print("not found"); exit(1) }
                 let watcher = Task { while !Task.isCancelled { print(c.state[app.bundleID] as Any); try? await Task.sleep(for: .seconds(2)) } }
                 await c.updateList([app]); watcher.cancel()
-                let now = c.apps.first { $0.bundleID == app.bundleID }
+                let now = c.apps.first { $0.url == app.url }
                 print("result:", c.state[app.bundleID] as Any, "version now:", now?.version ?? "?", "hasUpdate:", now?.hasUpdate ?? false)
                 exit(0)
             }
@@ -827,9 +984,44 @@ func selfTest() {
     zm.latest = "7.3.0.1"; precondition(zm.hasUpdate)
     var sh = AppInfo(name: "Shottr", url: URL(fileURLWithPath: "/x"), bundleID: "s", version: "1.9.3", build: "137", isMAS: false, feedURL: nil)
     sh.latest = "1.10.0"; precondition(sh.hasUpdate)
-    precondition(classify("sudo: a terminal is required to read the password", usedPassword: false) == .needsAdmin)
-    precondition(classify("curl: (6) Could not resolve host: github.com", usedPassword: false) == .network)
-    precondition(classify("Error: shottr: something odd", usedPassword: false) == .other("shottr: something odd"))
+    precondition(classify("sudo: a terminal is required to read the password") == .needsAdmin)
+    precondition(classify("curl: (6) Could not resolve host: github.com") == .network)
+    precondition(classify("Error: shottr: something odd") == .other("shottr: something odd"))
+    precondition(classify("Error: Cannot upgrade '/Applications/X.app' because your terminal does not have App Management permissions.") == .needsPermission)
+    precondition(classify("63:68: execution error: Kullanıcı iptal etti. (-128)\nsudo: a password is required") == .cancelled)
+
+    // Brave: the short version starts with the Chromium number, so only the build numbers can be compared
+    var br = AppInfo(name: "Brave Browser", url: URL(fileURLWithPath: "/x"), bundleID: "b", version: "159.1.101.67", build: "201.67", isMAS: false, feedURL: nil)
+    br.latest = "1.101.68.0,201.68"; precondition(br.hasUpdate && br.latestText == "1.101.68.0")
+    br.latest = "1.101.67.0,201.67"; precondition(!br.hasUpdate)
+    // a version we installed ourselves is not offered again; a newer one is
+    var an = AppInfo(name: "Android Studio", url: URL(fileURLWithPath: "/x"), bundleID: "a", version: "2026.2", build: "AI-262.1", isMAS: false, feedURL: nil)
+    an.latest = "2026.2.3.7,rabbit3-patch1"; precondition(an.hasUpdate)
+    an.applied = true; precondition(!an.hasUpdate)
+
+    // same app name in two casks; a stranger's app with the same name; an Office app next to the Office suite
+    let index = caskIndex([
+        ["token": "telegram", "version": "13.5.0,283726", "artifacts": [["uninstall": [["quit": "ru.keepcoder.Telegram"]]], ["app": ["Telegram.app"], "target": "/Applications/Telegram.app"]]],
+        ["token": "telegram-desktop", "version": "7.5.3", "artifacts": [["app": ["Telegram.app", ["target": "Telegram Desktop.app"]] as [Any], "target": "/Applications/Telegram Desktop.app"], ["zap": [["trash": ["~/Library/Preferences/com.tdesktop.Telegram.plist"]]]]]],
+        ["token": "microsoft-office", "version": "16.118", "artifacts": [["uninstall": [["delete": ["/Applications/Microsoft Excel.app", "/Applications/Microsoft Word.app"]]]], ["zap": [["trash": ["~/Library/Containers/com.microsoft.Excel"]]]]]],
+        ["token": "microsoft-excel", "version": "16.118", "artifacts": [["zap": [["trash": ["~/Library/Containers/com.microsoft.Excel"]]]]]],
+        ["token": "old", "version": "1", "variations": [thisMac: ["version": "0.9"]], "artifacts": [["app": ["Old.app"]]]],
+        ["token": "future", "version": "1", "depends_on": ["macos": [">=": ["99"]]], "artifacts": [["app": ["Future.app"]]]],
+        ["token": "chip", "version": "1", "depends_on": ["arch": [["type": "riscv", "bits": 64] as [String: Any]]], "artifacts": [["app": ["Chip.app"]]]],
+        ["token": "fine", "version": "1", "depends_on": ["macos": [">=": ["13"]], "arch": [["type": "arm"], ["type": "intel"]]] as [String: Any], "artifacts": [["app": ["Fine.app"]]]],
+    ], wanted: ["Telegram.app", "Telegram Desktop.app", "Microsoft Excel.app", "microsoft-excel", "Old.app", "Future.app", "Chip.app", "Fine.app"])
+    precondition(index["Future.app"] == nil && index["Chip.app"] == nil && index["Fine.app"] != nil)
+    func pick(_ name: String, _ id: String, inBrew: String = "") -> String {
+        let app = AppInfo(name: name, url: URL(fileURLWithPath: "/Applications/\(name).app"), bundleID: id, version: "1", build: "1", isMAS: false, feedURL: nil)
+        return pickCask(app, index) { $0 == inBrew }.map { "\($0.cask.token) \($0.cask.version) \($0.safe ? "safe" : "unsafe")" } ?? "none"
+    }
+    precondition(pick("Telegram", "ru.keepcoder.Telegram") == "telegram 13.5.0,283726 safe")
+    precondition(pick("Telegram Desktop", "com.tdesktop.Telegram") == "telegram-desktop 7.5.3 safe")
+    precondition(pick("Telegram", "com.me.mytelegram") == "telegram 13.5.0,283726 unsafe") // never install over it
+    precondition(pick("Microsoft Excel", "com.microsoft.Excel") == "microsoft-excel 16.118 safe")
+    precondition(pick("Microsoft Excel", "com.microsoft.Excel", inBrew: "microsoft-office") == "microsoft-office 16.118 safe")
+    precondition(pick("Old", "x.y.old") == "old 0.9 unsafe") // the version for this Mac wins
+    precondition(changeAllowed(FileManager.default.temporaryDirectory))
     precondition(httpsURLs(in: Data("xx\0https://web.whatsapp.com/desktop/mac_native/updates\0yy https://a.b/c".utf8))
                  == ["https://web.whatsapp.com/desktop/mac_native/updates", "https://a.b/c"])
     let feedXML = """

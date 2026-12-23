@@ -110,7 +110,7 @@
           Windows için indir
         </a>
       </div>
-      <p class="fine">Ücretsiz · Mac: macOS 13+, Apple Silicon ve Intel · Windows: 10 ve 11 · 60 KB – 600 KB</p>
+      <p class="fine">Ücretsiz · Mac: macOS 13+, Apple Silicon ve Intel · Windows: 10 ve 11 · 70 KB – 850 KB</p>
     </div>
 
     <div class="window" aria-hidden="true">
@@ -146,6 +146,7 @@
           <tr><th scope="row">Açılışta ya da <b>Kontrol Et</b> ile tüm uygulamaları kontrol eder</th><td>✓</td><td>✓</td></tr>
           <tr><th scope="row"><b>Hepsini Güncelle</b> ya da tek tek güncelleme</th><td>✓</td><td>✓ <span>çift tık ya da sağ tık</span></td></tr>
           <tr><th scope="row">İndirme yüzdesi ve dönen çark</th><td>✓</td><td>✓</td></tr>
+          <tr><th scope="row"><b>Güncellendi</b> demeden önce yeni sürümü bilgisayarında kontrol eder</th><td>✓</td><td>✓</td></tr>
           <tr><th scope="row">Hata olursa sebebi ve çözüm butonu</th><td>✓</td><td>✓</td></tr>
           <tr><th scope="row">Şifre / yönetici izni isteyen uygulamalar</th><td>Mac şifresini hemen sorar</td><td>Sağ tık → <b>Yönetici Olarak Dene</b></td></tr>
           <tr><th scope="row">İstemediğin uygulamayı listeden kaldırma</th><td>Sağ tık → <b>Listeden Kaldır</b></td><td>Sağ tık → <b>Listeden Kaldır</b></td></tr>
@@ -166,9 +167,11 @@
       <li><div>Bu komutu kopyala, Terminal'e yapıştır ve Enter'a bas:
         <div class="cmd"><pre id="cmd-mac">curl -fsSL https://check-updates.armanalis.workers.dev/install.sh | sh</pre><button type="button" data-copy="cmd-mac">Kopyala</button></div></div></li>
       <li><div>Check Updates kendiliğinden açılır ve kontrol eder. <b>Hepsini Güncelle</b>'ye bas. Sonraki açılışlarda Spotlight'ta "Check Updates" yazman yeterli.</div></li>
+      <li><div>İlk güncellemede macOS izin ister: <b>Sistem Ayarları → Gizlilik ve Güvenlik → Uygulama Yönetimi</b>'nde <b>Check Updates</b>'i aç, sonra <b>Hepsini Güncelle</b>'ye tekrar bas.</div></li>
     </ol>
     <p class="note">Komut sadece uygulamayı indirip Uygulamalar klasörüne koyar; ne yaptığını <a href="https://check-updates.armanalis.workers.dev/install.sh" style="color:var(--green)">buradan okuyabilirsin</a>.
-      Web'den indirilen uygulamaları otomatik güncellemek için <a href="https://brew.sh" style="color:var(--green)">Homebrew</a> gerekir; yoksa Check Updates uygulamanın kendi sitesini açar.</p>
+      Web'den indirilen uygulamaları otomatik güncellemek için <a href="https://brew.sh" style="color:var(--green)">Homebrew</a> gerekir; yoksa Check Updates uygulamanın kendi sitesini açar.
+      App Store uygulamalarını Apple sadece App Store'un güncellemesine izin verir; onlar için App Store'un güncellemeler sayfası açılır.</p>
     <details class="note"><summary>Terminal kullanmadan kurmak istersen</summary>
       <a href="https://check-updates.armanalis.workers.dev/CheckUpdates.zip" download style="color:var(--green)">CheckUpdates.zip</a>'i indir, aç ve uygulamayı Uygulamalar'a sürükle. Açarken "doğrulanamadı" uyarısı çıkarsa
       <b>Bitti</b>'ye bas, <b>Sistem Ayarları → Gizlilik ve Güvenlik</b>'te en alttaki <b>Yine de Aç</b>'a bas.</details>

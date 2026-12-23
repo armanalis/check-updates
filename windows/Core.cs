@@ -17,6 +17,7 @@ public static class Lang
         ["updates"] = ("{0} updates available", "{0} güncelleme var"),
         ["update1"] = ("1 update available", "1 güncelleme var"),
         ["allUpToDate"] = ("All up to date", "Hepsi güncel"),
+        ["checkFailed"] = ("Couldn't check. Look at your internet connection", "Kontrol edilemedi. İnternet bağlantına bak"),
         ["updating"] = ("Updating {0}/{1}", "Güncelleniyor {0}/{1}"),
         ["check"] = ("Check", "Kontrol Et"),
         ["updateAll"] = ("Update All", "Hepsini Güncelle"),
@@ -29,11 +30,16 @@ public static class Lang
         ["colStatus"] = ("Status", "Durum"),
         ["preparing"] = ("Preparing…", "Hazırlanıyor…"),
         ["asAdmin"] = ("Installing as administrator…", "Yönetici olarak kuruluyor…"),
+        ["installing"] = ("Installing…", "Kuruluyor…"),
+        ["confirming"] = ("Installed, checking…", "Kuruldu, kontrol ediliyor…"),
         ["updated"] = ("✓ Updated", "✓ Güncellendi"),
+        ["finished"] = ("✓ Installer finished", "✓ Kurulum bitti"),
+        ["notApplied"] = ("Windows still has the old version. Close the app or restart the PC, then check again",
+                          "Windows'ta hâlâ eski sürüm var. Uygulamayı kapat ya da bilgisayarı yeniden başlat, sonra tekrar kontrol et"),
         ["doubleClick"] = ("Update (double-click)", "Güncelle (çift tık)"),
-        ["truncated"] = ("Can't be updated alone", "Tek başına güncellenemiyor"),
-        ["truncatedMsg"] = ("This app's ID is shortened by winget, so it can't be updated on its own. Use Update All.",
-                            "Bu uygulamanın kimliği winget tarafından kısaltılmış, tek başına güncellenemiyor. Hepsini Güncelle'yi kullan."),
+        ["truncated"] = ("Update App Installer first", "Önce Uygulama Yükleyicisi'ni güncelle"),
+        ["truncatedMsg"] = ("This PC has an old winget that shortens this app's ID, so it can't be updated from here. Update \"App Installer\" in the Microsoft Store, then check again.",
+                            "Bu bilgisayardaki eski winget bu uygulamanın kimliğini kısaltıyor, bu yüzden buradan güncellenemiyor. Microsoft Store'da \"Uygulama Yükleyicisi\"ni güncelle, sonra tekrar kontrol et."),
         ["confirmTitle"] = ("Update All", "Hepsini Güncelle"),
         ["confirmMsg"] = ("Update {0} apps?\n\nSome apps may close while updating. Save any unsaved work first.",
                           "{0} uygulama güncellensin mi?\n\nBazı uygulamalar güncellenirken kapanabilir; kaydedilmemiş işin varsa önce kaydet."),
@@ -46,10 +52,12 @@ public static class Lang
         ["hideHelp"] = ("Hidden apps can be turned back on in Settings.", "Kaldırılan uygulamaları Ayarlar'dan geri açabilirsin."),
         ["failAdmin"] = ("Needs administrator rights. Right-click → Retry as Administrator", "Yönetici izni gerekiyor. Sağ tık → Yönetici Olarak Dene"),
         ["failInUse"] = ("App is open. Close it and retry", "Uygulama açık. Kapatıp tekrar dene"),
-        ["failNetwork"] = ("No internet connection", "İnternet bağlantısı yok"),
+        ["failNetwork"] = ("Download failed. Check your internet connection", "İndirilemedi. İnternet bağlantını kontrol et"),
+        ["failReinstall"] = ("The new version has a different installer. Uninstall the app, then install it again",
+                             "Yeni sürümün kurulum türü farklı. Uygulamayı kaldırıp yeniden kur"),
         ["failHash"] = ("Download didn't match. Try again later", "İndirilen dosya doğrulanamadı. Sonra tekrar dene"),
         ["failCancelled"] = ("Cancelled", "İptal edildi"),
-        ["failReboot"] = ("Restart your PC to finish", "Bitirmek için bilgisayarı yeniden başlat"),
+        ["failReboot"] = ("Restart your PC, then check again", "Bilgisayarı yeniden başlat, sonra tekrar kontrol et"),
         ["failDisk"] = ("Not enough disk space", "Diskte yer yok"),
         ["failBusy"] = ("Another install is running. Retry in a minute", "Başka bir kurulum sürüyor. Biraz sonra tekrar dene"),
         ["failNoUpdate"] = ("winget has no installable update for this app", "winget bu uygulama için kurulabilir bir güncelleme bulamadı"),
@@ -82,6 +90,8 @@ public class Settings
     public string Lang = "system";
     public bool StoreApps = true, OtherApps = true;
     public SortedSet<string> Hidden = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+    // app id → version we installed, for apps whose installed version Windows doesn't know. winget lists them forever.
+    public Dictionary<string, string> Applied = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
     public static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CheckUpdates", "settings.txt");
@@ -98,12 +108,14 @@ public class Settings
             else if (k == "store") s.StoreApps = v != "0";
             else if (k == "other") s.OtherApps = v != "0";
             else if (k == "hide" && v.Length > 0) s.Hidden.Add(v);
+            else if (k == "applied" && v.Contains("|")) s.Applied[v.Substring(0, v.IndexOf('|'))] = v.Substring(v.IndexOf('|') + 1);
         }
         return s;
     }
 
     public string Serialize() =>
-        $"lang={Lang}\nstore={(StoreApps ? 1 : 0)}\nother={(OtherApps ? 1 : 0)}\n" + string.Concat(Hidden.Select(h => $"hide={h}\n"));
+        $"lang={Lang}\nstore={(StoreApps ? 1 : 0)}\nother={(OtherApps ? 1 : 0)}\n" + string.Concat(Hidden.Select(h => $"hide={h}\n"))
+        + string.Concat(Applied.Select(a => $"applied={a.Key}|{a.Value}\n"));
 
     public static Settings Load(string path = null)
     {
@@ -117,12 +129,12 @@ public class Settings
         File.WriteAllText(path, Serialize());
     }
 
-    /// What the main list shows: not hidden, and its source is switched on.
+    /// What the main list shows: not hidden, not already installed by us, and its source is switched on.
     public bool Shows(Pkg p) =>
-        !Hidden.Contains(p.Id) && (p.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase) ? StoreApps : OtherApps);
+        !Hidden.Contains(p.Id) && !(!p.VersionKnown && Applied.TryGetValue(p.Id, out var v) && v == p.Available) && (p.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase) ? StoreApps : OtherApps);
 }
 
-public enum Failure { None, NeedsAdmin, InUse, Network, Hash, Cancelled, Reboot, Disk, Busy, NoUpdate, Other }
+public enum Failure { None, NeedsAdmin, InUse, Network, Hash, Cancelled, Reboot, Disk, Busy, NoUpdate, Reinstall, Other }
 
 public static class Errors
 {
@@ -132,15 +144,27 @@ public static class Errors
         switch ((uint)code)
         {
             case 0: return Failure.None;
-            case 0x800704C7: return Failure.Cancelled;           // ERROR_CANCELLED, e.g. UAC prompt declined
-            case 0x80070005: return Failure.NeedsAdmin;          // E_ACCESSDENIED
-            case 0x8A150011: return Failure.Hash;                // installer hash mismatch
+            case 0x800704C7:                                     // ERROR_CANCELLED, e.g. UAC prompt declined
+            case 0x8A15010C: return Failure.Cancelled;           // cancelled in the installer
+            case 0x80070005:                                     // E_ACCESSDENIED
+            case 0x8A150019: return Failure.NeedsAdmin;          // command requires administrator
+            case 0x8A150011:                                     // installer hash mismatch
+            case 0x8A15002E: return Failure.Hash;                // download size mismatch
+            case 0x8A150010:                                     // no installer for this system
             case 0x8A15002B: return Failure.NoUpdate;            // no applicable upgrade
-            case 0x8A150101: return Failure.InUse;               // package in use
+            case 0x8A15008E:                                     // new version uses another install technology
+            case 0x8A150114: return Failure.Reinstall;           // installer can't upgrade
+            case 0x8A150101:                                     // package in use
+            case 0x8A150103:                                     // file in use
+            case 0x8A150111: return Failure.InUse;               // package in use by another app
             case 0x8A150102: return Failure.Busy;                // another install in progress
-            case 0x8A150104: return Failure.Disk;                // disk full
-            case 0x8A150106: return Failure.Network;             // no network
-            case 0x8A150109: return Failure.Reboot;              // reboot required to finish
+            case 0x8A150105: return Failure.Disk;                // disk full
+            case 0x8A150008:                                     // download failed
+            case 0x8A150086:                                     // empty download
+            case 0x8A150107: return Failure.Network;             // no network
+            case 0x8A150109:                                     // reboot required to finish
+            case 0x8A15010A:                                     // reboot required before the install
+            case 0x8A15010B: return Failure.Reboot;              // PC will restart
         }
         var o = (output ?? "").ToLowerInvariant();
         if (o.Contains("administrator") || o.Contains("access is denied") || o.Contains("elevation")) return Failure.NeedsAdmin;
@@ -164,6 +188,7 @@ public static class Errors
             case Failure.Disk: return Lang.L("failDisk");
             case Failure.Busy: return Lang.L("failBusy");
             case Failure.NoUpdate: return Lang.L("failNoUpdate");
+            case Failure.Reinstall: return Lang.L("failReinstall");
             default: return Lang.L("failOther") + $" (0x{code:X8})";
         }
     }

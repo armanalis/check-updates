@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -14,7 +15,13 @@ public class Pkg
     public string Name = "", Id = "", Version = "", Available = "", Source = "";
     // winget cuts long ids with "…" when the table is narrow; those can't be targeted one by one
     public bool IdTruncated => Id.EndsWith("…");
+    // "Unknown" = Windows has no version for this app, so a comparison can't confirm an update
+    public bool VersionKnown => Version.Any(char.IsDigit);
+    // updated in this session: stays in the list as proof until the next check
+    public bool Done;
 }
+
+public enum Outcome { Updated, NewerOut, StillOld, CantTell }
 
 public static class Winget
 {
@@ -65,24 +72,42 @@ public static class Winget
     static double Bytes(string n, string unit) =>
         double.Parse(n.Replace(',', '.'), CultureInfo.InvariantCulture) * (unit == "GB" ? 1e9 : unit == "MB" ? 1e6 : 1e3);
 
+    /// Null = winget could not check, so "All up to date" would be a guess.
     public static async Task<List<Pkg>> ListUpgrades()
     {
-        var (_, output) = await Run("upgrade " + Quiet, null);
-        return ParseUpgradeTable(output);
+        if (!NetworkInterface.GetIsNetworkAvailable()) return null; // offline, winget answers from an old copy of its catalog
+        var (code, output) = await Task.Run(() => Run("upgrade " + Quiet));
+        var list = ParseUpgradeTable(output);
+        var nothingToDo = code == 0 || (uint)code == 0x8A150014 || (uint)code == 0x8A15002B; // "nothing found", "no update"
+        return list.Count > 0 || nothingToDo ? list : null;
     }
 
-    public static Task<(int code, string output)> Upgrade(Pkg p, Action<double> progress) =>
-        Run($"upgrade --id \"{p.Id}\" --exact --silent --accept-package-agreements {Quiet}", chunk =>
+    /// What really happened to p, judged by a new `winget upgrade` list. An installer's exit code is not proof:
+    /// it can report success and change nothing.
+    public static Outcome Confirm(Pkg p, List<Pkg> now)
+    {
+        if (now == null) return Outcome.CantTell;
+        if (now.Any(q => q.Id == p.Id && q.Version == p.Version)) return p.VersionKnown ? Outcome.StillOld : Outcome.CantTell;
+        return now.Any(q => q.Id == p.Id) ? Outcome.NewerOut : Outcome.Updated;
+    }
+
+    static string UpgradeArgs(Pkg p) => $"upgrade --id \"{p.Id}\" --exact --silent --accept-package-agreements {Quiet}";
+
+    public static Task<(int code, string output)> Upgrade(Pkg p, Action<double> progress) => Task.Run(() =>
+    {
+        void OnChunk(string chunk)
         {
             var pct = LastPercent(chunk);
             if (pct.HasValue) progress(pct.Value);
-        });
+        }
+        return HiddenConsole.Run("winget " + UpgradeArgs(p), OnChunk) ?? Run(UpgradeArgs(p), OnChunk);
+    });
 
     /// Same upgrade, started through Windows' "Run as administrator" prompt (UAC). Elevated processes can't
     /// share their output with us, so there is no percentage here, only the exit code.
     public static Task<int> UpgradeElevated(Pkg p) => Task.Run(() =>
     {
-        var psi = new ProcessStartInfo("winget", $"upgrade --id \"{p.Id}\" --exact --silent --accept-package-agreements {Quiet}")
+        var psi = new ProcessStartInfo("winget", UpgradeArgs(p))
         {
             UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
         };
@@ -97,7 +122,7 @@ public static class Winget
     });
 
     /// Runs winget and streams raw output (progress bars use \r, so line-based reading would miss them).
-    static Task<(int, string)> Run(string args, Action<string> onChunk) => Task.Run(() =>
+    static (int code, string output) Run(string args, Action<string> onChunk = null)
     {
         var psi = new ProcessStartInfo("winget", args)
         {
@@ -120,5 +145,5 @@ public static class Winget
             proc.WaitForExit();
             return (proc.ExitCode, all.ToString() + err.Result);
         }
-    });
+    }
 }

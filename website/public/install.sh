@@ -19,7 +19,11 @@ ditto -x -k "$TMP/CheckUpdates.zip" "$TMP/out"
 [ -d "$TMP/out/$APP" ] || { echo "Hata: indirilen dosya bozuk."; exit 1; }
 
 osascript -e 'quit app "Check Updates"' >/dev/null 2>&1 || true
-rm -rf "$DEST/$APP"   # replace an older version of this app only
+# replace an older version of this app only; macOS can block this until Terminal is allowed to change apps
+rm -rf "$DEST/$APP" 2>/dev/null || {
+  echo "macOS engelledi. Sistem Ayarları → Gizlilik ve Güvenlik → Uygulama Yönetimi'nde Terminal'i aç, sonra komutu tekrar çalıştır."
+  exit 1
+}
 ditto "$TMP/out/$APP" "$DEST/$APP"
 xattr -dr com.apple.quarantine "$DEST/$APP" 2>/dev/null || true
 
