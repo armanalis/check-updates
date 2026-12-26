@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
+using System.IO;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using static Lang;
@@ -15,6 +16,7 @@ static class Program
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        SelfUpdateApply.Repair();
         Application.Run(new MainForm());
     }
 }
@@ -31,6 +33,9 @@ class MainForm : Form
     readonly Button oneBtn = new Button { AutoSize = true };
     readonly Button allBtn = new Button { AutoSize = true };
     readonly Button settingsBtn = new Button { Text = "⚙", AutoSize = true, Font = new Font("Segoe UI Symbol", 10) };
+    readonly Panel selfBar = new Panel { Dock = DockStyle.Top, Height = 40, Visible = false, Padding = new Padding(12, 6, 12, 6) };
+    readonly Label selfLabel = new Label { AutoSize = true, Anchor = AnchorStyles.Left };
+    readonly Button selfBtn = new Button { AutoSize = true, Anchor = AnchorStyles.Right };
     readonly ListView list = new ListView { View = View.Details, FullRowSelect = true, Dock = DockStyle.Fill, Font = new Font("Segoe UI", 10), ShowItemToolTips = true };
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolTip tips = new ToolTip();
@@ -47,6 +52,9 @@ class MainForm : Form
     int frame;
     string titleText = "";
     bool busy;
+    string selfLatest;
+    SiteRelease selfRelease;
+    bool selfBusy;
 
     public MainForm()
     {
@@ -72,11 +80,18 @@ class MainForm : Form
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.Controls.Add(title, 0, 0); header.Controls.Add(right, 1, 0);
+        var selfRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
+        selfRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        selfRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        selfRow.Controls.Add(selfLabel, 0, 0); selfRow.Controls.Add(selfBtn, 1, 0);
+        selfBar.Controls.Add(selfRow);
         Controls.Add(list);
         Controls.Add(header);
+        Controls.Add(selfBar);
 
         repo.LinkClicked += (s, e) => Process.Start(new ProcessStartInfo(RepoUrl) { UseShellExecute = true });
-        checkBtn.Click += async (s, e) => await Check();
+        checkBtn.Click += async (s, e) => { var self = CheckSelf(); await Check(); await self; };
+        selfBtn.Click += async (s, e) => await InstallSelf();
         oneBtn.Click += async (s, e) => await UpdateSelected();
         allBtn.Click += async (s, e) =>
         {
@@ -99,7 +114,7 @@ class MainForm : Form
                 }
         };
         spin.Tick += (s, e) => { frame++; Render(); };
-        Shown += async (s, e) => await Check();
+        Shown += async (s, e) => { var self = CheckSelf(); await Check(); await self; };
         ApplyTexts();
     }
 
@@ -109,6 +124,7 @@ class MainForm : Form
         oneBtn.Text = L("updateSelected");
         allBtn.Text = L("updateAll");
         tips.SetToolTip(settingsBtn, L("settings"));
+        ShowSelfBar();
         string[] cols = { "colApp", "colInstalled", "colLatest", "colStatus" };
         for (int i = 0; i < 4; i++) list.Columns[i].Text = L(cols[i]);
     }
@@ -136,6 +152,76 @@ class MainForm : Form
         pkgs.Remove(p);
         status.Remove(p.Id); failed.Remove(p.Id);
         SetBusy(false, null);
+    }
+
+    async Task CheckSelf()
+    {
+        if (selfBusy) return;
+        try
+        {
+            var remote = await System.Threading.Tasks.Task.Run(() => SelfUpdateApply.FetchSiteRelease());
+            if (remote != null && SelfUpdate.Newer(remote.Version, SelfUpdate.CurrentVersion))
+            {
+                selfRelease = remote;
+                selfLatest = remote.Version;
+            }
+            else { selfRelease = null; selfLatest = null; }
+        }
+        catch { selfRelease = null; selfLatest = null; }
+        ShowSelfBar();
+    }
+
+    void ShowSelfBar()
+    {
+        selfBar.Visible = selfLatest != null;
+        if (selfLatest == null) return;
+        selfLabel.Text = selfBusy ? L("selfUpdating") : L("selfUpdate", selfLatest);
+        selfBtn.Text = L("update");
+        selfBtn.Enabled = !selfBusy && !busy;
+        selfLabel.ForeColor = SystemColors.WindowText;
+    }
+
+    async Task InstallSelf()
+    {
+        if (selfRelease == null || selfBusy || busy) return;
+        if (!SelfUpdateApply.IsWritable(Path.GetDirectoryName(Application.ExecutablePath)))
+        {
+            selfLabel.Text = L("selfFailed");
+            selfLabel.ForeColor = Color.DarkOrange;
+            return;
+        }
+        selfBusy = true;
+        ShowSelfBar();
+        SetBusy(true, L("selfUpdating"));
+        var staged = Application.ExecutablePath + ".new";
+        var release = selfRelease;
+        try
+        {
+            await System.Threading.Tasks.Task.Run(() =>
+            {
+                SelfUpdateApply.DownloadExe(staged, pct =>
+                {
+                    try
+                    {
+                        if (IsHandleCreated && !IsDisposed)
+                            BeginInvoke((Action)(() => { selfLabel.Text = L("selfUpdating") + " " + Pct(pct); }));
+                    }
+                    catch { }
+                });
+                SelfUpdateApply.Verify(staged, release);
+            });
+            SelfUpdateApply.ReplaceAndRestart(staged);
+        }
+        catch
+        {
+            try { if (File.Exists(staged)) File.Delete(staged); } catch { }
+            selfBusy = false;
+            selfLabel.Text = L("selfFailed");
+            selfLabel.ForeColor = Color.DarkOrange;
+            selfBtn.Text = L("selfRetry");
+            selfBtn.Enabled = true;
+            SetBusy(false, null);
+        }
     }
 
     async Task Check()
@@ -226,9 +312,12 @@ class MainForm : Form
     {
         busy = on;
         checkBtn.Enabled = oneBtn.Enabled = allBtn.Enabled = settingsBtn.Enabled = !on;
+        if (selfBar.Visible) selfBtn.Enabled = !on && !selfBusy;
         if (on) spin.Start(); else spin.Stop();
         var n = pkgs.Count(p => !p.Done);
         titleText = text ?? (checkFailed ? L("checkFailed") : n == 0 ? L("allUpToDate") : n == 1 ? L("update1") : L("updates", n));
+        var hidden = all.Count(p => settings.Hidden.Contains(p.Id));
+        if (text == null && hidden > 0) titleText += L("hiddenCount", hidden); // hidden apps have updates too
         Render();
     }
 

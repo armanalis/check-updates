@@ -90,4 +90,15 @@ Lang.Choice = "tr"; Check(Lang.L("updates", 3) == "3 güncelleme var" && Lang.Pc
 Lang.Choice = "en"; Check(Lang.L("updates", 3) == "3 updates available" && Lang.Pct(45) == "45%", "english");
 Check(Errors.Message(Failure.Other, unchecked((int)0x8A150011)).Contains("0x8A150011"), "code in message");
 
+// In-app updates: only a real version.json, and 1.3 == 1.3.0
+var hash = new string('a', 64);
+Check(SelfUpdate.ParseVersion("{\"version\":\"1.3\"}") == "1.3", "site version");
+Check(SelfUpdate.ParseRelease("{\"version\":\"1.3\",\"windows\":\"" + hash + "\"}").Version == "1.3", "site release");
+Check(SelfUpdate.ParseRelease("{\"version\":\"1.3\"}") == null, "release needs hash");
+Check(SelfUpdate.ParseVersion("{\"version\":\"nope\"}") == null && SelfUpdate.ParseVersion("not json") == null, "bad site version");
+Check(SelfUpdate.Newer("1.3", "1.2") && !SelfUpdate.Newer("1.3", "1.3") && !SelfUpdate.Newer("1.3", "1.3.0"), "newer");
+Check(SelfUpdate.Newer("1.10", "1.9") && SelfUpdate.Newer("1.3.1", "1.3"), "newer patch");
+Check(SelfUpdate.LooksLikeExe(new byte[] { (byte)'M', (byte)'Z' }.Concat(new byte[2000]).ToArray()), "mz");
+Check(!SelfUpdate.LooksLikeExe(new byte[] { 0, 1, 2 }), "not exe");
+
 Console.WriteLine("parser tests ok");

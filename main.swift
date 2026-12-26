@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CryptoKit
 
 // MARK: - Language (English + Turkish)
 
@@ -46,6 +47,8 @@ let strings: [String: (en: String, tr: String)] = [
     "failed": ("Update failed", "Güncellenemedi"),
     "retry": ("Retry", "Tekrar Dene"),
     "hide": ("Hide from List", "Listeden Kaldır"),
+    "hiddenList": ("Not checked (hidden): %@", "Kontrol edilmiyor (gizli): %@"),
+    "showAgain": ("Show Again", "Tekrar Göster"),
     "hideShort": ("Hide", "Kaldır"),
     "hideHelp": ("Stops checking this app. Turn it back on in Settings.", "Bu uygulama artık kontrol edilmez. Ayarlar'dan tekrar açabilirsin."),
     "openSite": ("Website", "Siteyi Aç"),
@@ -61,6 +64,12 @@ let strings: [String: (en: String, tr: String)] = [
     "system": ("System", "Sistem"),
     "about": ("About", "Hakkında"),
     "done": ("Done", "Bitti"),
+    "selfUpdate": ("Check Updates %@ is available", "Check Updates %@ çıktı"),
+    "selfUpdating": ("Updating Check Updates…", "Check Updates güncelleniyor…"),
+    "selfFailed": ("Couldn't update Check Updates", "Check Updates güncellenemedi"),
+    "selfMove": ("Move Check Updates to the Applications folder, then update",
+                 "Check Updates'i Uygulamalar klasörüne taşı, sonra güncelle"),
+    "selfRetry": ("Retry", "Tekrar Dene"),
 ]
 
 func L(_ key: String) -> String {
@@ -71,6 +80,12 @@ func L(_ key: String, _ args: CVarArg...) -> String { String(format: L(key), arg
 func pctText(_ p: Double) -> String { isTurkish() ? "%\(Int(p))" : "\(Int(p))%" }
 
 let repoURL = URL(string: "https://github.com/armanalis/check-updates")!
+let siteURL = URL(string: "https://check-updates.armanalis.workers.dev")!
+let ownBundleID = "com.armanalis.checkupdates"
+
+func ownVersion() -> String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+}
 
 // MARK: - Model
 
@@ -445,6 +460,166 @@ func check(_ app: AppInfo, casks: [String: [Cask]]) async -> AppInfo {
     return a
 }
 
+// MARK: - Updating Check Updates itself
+
+struct SiteRelease {
+    let version: String
+    let mac: String
+}
+
+func isSHA256(_ s: String) -> Bool { s.count == 64 && s.allSatisfy(\.isHexDigit) }
+
+/// {"version":"1.3","mac":"<sha256>","windows":"<sha256>"}. A missing hash is ignored, so a bad deploy cannot push a random download.
+func parseSiteRelease(_ data: Data) -> SiteRelease? {
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let v = json["version"] as? String, !versionParts(v).isEmpty,
+          let mac = (json["mac"] as? String)?.lowercased(), isSHA256(mac) else { return nil }
+    return SiteRelease(version: v, mac: mac)
+}
+
+func sha256Hex(_ url: URL) -> String? {
+    guard let data = try? Data(contentsOf: url) else { return nil }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func bundleLooksValid(_ url: URL) -> Bool {
+    guard let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+          info["CFBundleIdentifier"] as? String == ownBundleID,
+          let exe = info["CFBundleExecutable"] as? String else { return false }
+    return FileManager.default.isExecutableFile(atPath: url.appendingPathComponent("Contents/MacOS/" + exe).path)
+}
+
+enum SelfUpdateError: Error {
+    case network, moveToApps, notWritable, blocked, badDownload, other(String)
+    var message: String {
+        switch self {
+        case .network: L("network")
+        case .moveToApps, .notWritable: L("selfMove")
+        case .blocked: L("needsPermission")
+        case .badDownload, .other: L("selfFailed")
+        }
+    }
+}
+
+func siteRelease() async -> SiteRelease? {
+    guard let (data, resp) = try? await web.data(from: siteURL.appendingPathComponent("version.json")),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return parseSiteRelease(data)
+}
+
+func downloadFile(_ url: URL, to dest: URL, progress: @escaping @MainActor (Double?) -> Void) async throws {
+    await progress(nil)
+    let (file, resp) = try await web.download(from: url)
+    guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw SelfUpdateError.network }
+    try? FileManager.default.removeItem(at: dest)
+    try FileManager.default.moveItem(at: file, to: dest)
+    await progress(100)
+}
+
+func runDitto(_ args: [String]) async -> Bool {
+    await withCheckedContinuation { cont in
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = args
+        p.terminationHandler = { cont.resume(returning: $0.terminationStatus == 0) }
+        do { try p.run() } catch { cont.resume(returning: false) }
+    }
+}
+
+/// After a self-update the previous bundle sits next to the new one until this launch proves the new copy works.
+func repairSelf() {
+    let dest = Bundle.main.bundleURL
+    let parent = dest.deletingLastPathComponent()
+    let bak = parent.appendingPathComponent(dest.lastPathComponent + ".cu-old")
+    if bundleLooksValid(dest) { return }
+    guard FileManager.default.fileExists(atPath: bak.path) else { return }
+    try? FileManager.default.removeItem(at: dest)
+    try? FileManager.default.moveItem(at: bak, to: dest)
+}
+
+/// Drop the previous bundle only after this copy has started far enough to show its window.
+func commitSelfUpdate() {
+    let dest = Bundle.main.bundleURL
+    guard bundleLooksValid(dest) else { return }
+    let parent = dest.deletingLastPathComponent()
+    try? FileManager.default.removeItem(at: parent.appendingPathComponent(dest.lastPathComponent + ".cu-old"))
+    try? FileManager.default.removeItem(at: parent.appendingPathComponent(dest.lastPathComponent + ".cu-new"))
+}
+
+/// Downloads the zip, stages the new app beside the current one, then quits so a helper can swap and reopen.
+/// Staging first means /Applications never sits without a Check Updates.app if the copy is interrupted.
+func installSelfUpdate(release: SiteRelease, progress: @escaping @MainActor (Double?) -> Void) async throws {
+    let dest = Bundle.main.bundleURL
+    if dest.path.contains("/AppTranslocation/") { throw SelfUpdateError.moveToApps }
+    let parent = dest.deletingLastPathComponent()
+    guard FileManager.default.isWritableFile(atPath: parent.path) else { throw SelfUpdateError.notWritable }
+    guard changeAllowed(dest) else { throw SelfUpdateError.blocked } // macOS can protect our own bundle too
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("check-updates-self-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    var handedOff = false
+    defer { if !handedOff { try? FileManager.default.removeItem(at: tmp) } }
+    let zip = tmp.appendingPathComponent("CheckUpdates.zip")
+    do {
+        try await downloadFile(siteURL.appendingPathComponent("CheckUpdates.zip"), to: zip, progress: progress)
+    } catch { throw SelfUpdateError.network }
+    guard sha256Hex(zip) == release.mac else { throw SelfUpdateError.badDownload }
+
+    let out = tmp.appendingPathComponent("out")
+    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    guard await runDitto(["-x", "-k", zip.path, out.path]) else { throw SelfUpdateError.badDownload }
+    let newApp = out.appendingPathComponent("Check Updates.app")
+    guard bundleLooksValid(newApp),
+          let info = NSDictionary(contentsOf: newApp.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+          let got = info["CFBundleShortVersionString"] as? String,
+          isNewer(got, than: ownVersion()), !isNewer(release.version, than: got) else { throw SelfUpdateError.badDownload }
+
+    await progress(nil) // installing
+    let staging = parent.appendingPathComponent(dest.lastPathComponent + ".cu-new")
+    try? FileManager.default.removeItem(at: staging)
+    guard await runDitto([newApp.path, staging.path]), bundleLooksValid(staging) else {
+        try? FileManager.default.removeItem(at: staging)
+        throw SelfUpdateError.badDownload
+    }
+
+    let bak = parent.appendingPathComponent(dest.lastPathComponent + ".cu-old")
+    let script = tmp.appendingPathComponent("apply.sh")
+    let body = """
+    #!/bin/sh
+    pid=$1; dest=$2; staging=$3; bak=$4; tmp=$5
+    n=0
+    while kill -0 "$pid" 2>/dev/null; do
+      n=$((n+1)); [ "$n" -gt 150 ] && exit 1
+      sleep 0.2
+    done
+    rm -rf "$bak"
+    if ! mv "$dest" "$bak"; then rm -rf "$staging" "$tmp"; /usr/bin/open "$dest"; exit 1; fi
+    if mv "$staging" "$dest"; then
+      /usr/bin/xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
+      /usr/bin/open "$dest"
+    else
+      rm -rf "$dest"
+      mv "$bak" "$dest"
+      /usr/bin/open "$dest" 2>/dev/null || true
+      rm -rf "$tmp"
+      exit 1
+    fi
+    rm -rf "$tmp"
+    """
+    try body.write(to: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = [script.path, String(ProcessInfo.processInfo.processIdentifier), dest.path, staging.path, bak.path, tmp.path]
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    handedOff = true
+    await MainActor.run { NSApp.terminate(nil) }
+}
+
 // MARK: - Settings
 
 enum Pref {
@@ -588,6 +763,34 @@ enum UpdateState { case working(Double?), installing, updated, inAppStore, inApp
     @Published var offline = false // no answer from any source, so "All up to date" would be a guess
     @Published var state: [String: UpdateState] = [:] // by bundle ID, so it survives a re-check
     @Published var updating: (done: Int, total: Int)?
+    @Published var selfLatest: String? // newer Check Updates on the website, if any
+    @Published var selfBusy = false
+    @Published var selfPct: Double?
+    @Published var selfError: String?
+    var selfRelease: SiteRelease?
+
+    func checkSelf() async {
+        guard !selfBusy else { return }
+        if let remote = await siteRelease(), isNewer(remote.version, than: ownVersion()) {
+            selfRelease = remote
+            selfLatest = remote.version
+        } else {
+            selfRelease = nil
+            selfLatest = nil
+            selfError = nil
+        }
+    }
+
+    func installSelf() async {
+        guard let release = selfRelease, !selfBusy else { return }
+        selfBusy = true; selfError = nil; selfPct = nil
+        do {
+            try await installSelfUpdate(release: release) { pct in self.selfPct = pct }
+        } catch {
+            selfError = (error as? SelfUpdateError)?.message ?? L("selfFailed")
+            selfBusy = false
+        }
+    }
 
     func run() async {
         busy = true
@@ -623,6 +826,11 @@ enum UpdateState { case working(Double?), installing, updated, inAppStore, inApp
         d.set(set.sorted().joined(separator: "\n"), forKey: "ignored")
         apps.removeAll { $0.bundleID == app.bundleID }
         state[app.bundleID] = nil
+    }
+
+    func unhide(_ app: AppInfo) async {
+        UserDefaults.standard.set(Pref.ignored.subtracting([app.bundleID]).sorted().joined(separator: "\n"), forKey: "ignored")
+        await run()
     }
 
     func updateList(_ list: [AppInfo]) async {
@@ -727,8 +935,23 @@ struct ContentView: View {
 
     var body: some View {
         let pending = checker.apps.filter(\.hasUpdate)
-        let locked = checker.busy || checker.updating != nil
+        let locked = checker.busy || checker.updating != nil || checker.selfBusy
         VStack(alignment: .leading, spacing: 0) {
+            if let remote = checker.selfLatest {
+                HStack {
+                    if checker.selfBusy {
+                        ProgressView().controlSize(.small)
+                        Text(checker.selfPct.map(pctText) ?? L("selfUpdating")).monospacedDigit()
+                    } else {
+                        Text(checker.selfError ?? L("selfUpdate", remote))
+                            .foregroundStyle(checker.selfError == nil ? Color.primary : Color.orange)
+                        Spacer()
+                        Button(checker.selfError == nil ? L("update") : L("selfRetry")) {
+                            Task { await checker.installSelf() }
+                        }.buttonStyle(.borderedProminent).disabled(locked)
+                    }
+                }.padding([.horizontal, .top])
+            }
             HStack {
                 if let u = checker.updating {
                     ProgressView().controlSize(.small)
@@ -746,7 +969,7 @@ struct ContentView: View {
                     Link("github.com/armanalis/check-updates", destination: repoURL)
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button(L("check")) { checker.state = [:]; Task { await checker.run() } }
+                        Button(L("check")) { checker.state = [:]; Task { await checker.checkSelf(); await checker.run() } }
                             .keyboardShortcut("r").disabled(locked)
                         Button(L("updateAll")) { confirmAll = true }
                             .buttonStyle(.borderedProminent).disabled(locked || pending.isEmpty)
@@ -759,6 +982,16 @@ struct ContentView: View {
                 HStack {
                     Text(L("needsBrew")).foregroundStyle(.secondary)
                     Link(L("getBrew"), destination: URL(string: "https://brew.sh")!)
+                }.font(.callout).padding([.horizontal, .bottom])
+            }
+            // without this line, "All up to date" is wrong when a hidden app has an update
+            let hidden = checker.installed.filter { Pref.ignored.contains($0.bundleID) }
+            if !hidden.isEmpty {
+                HStack {
+                    Text(L("hiddenList", hidden.map(\.name).joined(separator: ", "))).foregroundStyle(.secondary).lineLimit(2)
+                    Menu(L("showAgain")) {
+                        ForEach(hidden) { app in Button(app.name) { Task { await checker.unhide(app) } } }
+                    }.fixedSize().disabled(locked)
                 }.font(.callout).padding([.horizontal, .bottom])
             }
             List(checker.apps) { app in
@@ -786,6 +1019,8 @@ struct ContentView: View {
         .id(lang) // redraw every string when the language changes
         .frame(minWidth: 600, minHeight: 560)
         .task {
+            commitSelfUpdate()
+            await checker.checkSelf()
             await checker.run()
             await snapshotIfAsked()
         }
@@ -919,6 +1154,7 @@ struct SettingsView: View {
 
 @main struct CheckUpdatesApp: App {
     init() {
+        repairSelf()
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
         if CommandLine.arguments.contains("--audit") { // which sources answered for each app, and where they disagree
             Task { @MainActor in
@@ -1040,6 +1276,13 @@ func selfTest() {
     precondition(percent(cache: tmp, total: 1000) == 25)
     try? FileManager.default.removeItem(atPath: tmp + ".incomplete")
     precondition(percent(cache: tmp, total: 1000) == nil)
+    let macHash = String(repeating: "a", count: 64)
+    precondition(parseSiteRelease(Data(#"{"version":"1.3","mac":"\#(macHash)","windows":"\#(macHash)"}"#.utf8))?.version == "1.3")
+    precondition(parseSiteRelease(Data(#"{"version":"1.3"}"#.utf8)) == nil)
+    precondition(parseSiteRelease(Data(#"{"version":"nope","mac":"\#(macHash)"}"#.utf8)) == nil)
+    precondition(parseSiteRelease(Data("not json".utf8)) == nil)
+    precondition(isNewer("1.3", than: "1.2"))
+    precondition(!isNewer("1.3", than: "1.3"))
     print("selftest ok")
 }
 

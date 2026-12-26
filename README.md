@@ -59,6 +59,7 @@ Prefer a plain download? Get [`CheckUpdates.zip`](https://check-updates.armanali
 | Hide apps you don't want checked | Right-click → **Hide from List** | Right-click → **Hide from List** |
 | Settings: what to check, hidden apps, language | App Store / web apps, per-app switches | Microsoft Store / other apps, hidden apps |
 | English and Turkish | ✓ | ✓ |
+| Updates itself when a new Check Updates version is on the website | ✓ | ✓ |
 
 ## How it works
 
@@ -71,7 +72,7 @@ Prefer a plain download? Get [`CheckUpdates.zip`](https://check-updates.armanali
 | Installed to | `/Applications` (or `~/Applications`) | `%LOCALAPPDATA%\Programs\CheckUpdates`, with a Start menu shortcut |
 | Code | [`main.swift`](main.swift) (SwiftUI) | [`windows/`](windows) (C#, WinForms, .NET Framework 4.8) |
 
-Nothing is sent anywhere except version lookups: on Mac to Apple, Homebrew and the apps' own update feeds; on Windows through winget to Microsoft's catalogs.
+Nothing is sent anywhere except version lookups: on Mac to Apple, Homebrew and the apps' own update feeds; on Windows through winget to Microsoft's catalogs. On launch the app also asks [version.json](https://check-updates.armanalis.workers.dev/version.json) whether a newer Check Updates is out; if it is, one click downloads it from this site and reopens the new version. People already on 1.2 need to install 1.3 from the website once; after that, later versions arrive in the app.
 
 **Mac, first update:** macOS asks if Check Updates may change other apps. Allow it in System Settings → Privacy & Security → **App Management**, then press **Update All** again. A new version of Check Updates needs this again, because the app isn't signed with an Apple developer ID.
 
@@ -86,8 +87,11 @@ Mac: check which source answered for every app, and where they disagree:
 ```bash
 ./build.sh            # Mac app → build.noindex/, website/public/CheckUpdates.zip
 windows/build.sh      # Windows exe → website/public/CheckUpdates.exe; runs the tests first (needs .NET SDK, works on Mac)
+./write-version.sh    # website/public/version.json, only when both apps match VERSION
 ./make_icon.sh        # regenerate AppIcon.icns
 ```
+
+The version both apps report, and that `version.json` advertises, is the single line in [`VERSION`](VERSION). Bump that file, rebuild both apps (`write-version.sh` writes `version.json` only when the zip and the exe both match), then deploy the website.
 
 The Windows app targets .NET Framework 4.8, which ships with Windows 10 and 11, so the 70 KB `.exe` runs without installing anything.
 Testing it on a real PC: [`windows/TEST-CHECKLIST.md`](windows/TEST-CHECKLIST.md).

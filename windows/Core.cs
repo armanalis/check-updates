@@ -16,6 +16,7 @@ public static class Lang
         ["checking"] = ("Checking…", "Kontrol ediliyor…"),
         ["updates"] = ("{0} updates available", "{0} güncelleme var"),
         ["update1"] = ("1 update available", "1 güncelleme var"),
+        ["hiddenCount"] = (" ({0} hidden)", " ({0} gizli)"),
         ["allUpToDate"] = ("All up to date", "Hepsi güncel"),
         ["checkFailed"] = ("Couldn't check. Look at your internet connection", "Kontrol edilemedi. İnternet bağlantına bak"),
         ["updating"] = ("Updating {0}/{1}", "Güncelleniyor {0}/{1}"),
@@ -72,6 +73,10 @@ public static class Lang
         ["about"] = ("About", "Hakkında"),
         ["ok"] = ("OK", "Tamam"),
         ["cancel"] = ("Cancel", "İptal"),
+        ["selfUpdate"] = ("Check Updates {0} is available", "Check Updates {0} çıktı"),
+        ["selfUpdating"] = ("Updating Check Updates…", "Check Updates güncelleniyor…"),
+        ["selfFailed"] = ("Couldn't update Check Updates", "Check Updates güncellenemedi"),
+        ["selfRetry"] = ("Retry", "Tekrar Dene"),
     };
 
     public static string L(string key, params object[] args)
@@ -132,6 +137,90 @@ public class Settings
     /// What the main list shows: not hidden, not already installed by us, and its source is switched on.
     public bool Shows(Pkg p) =>
         !Hidden.Contains(p.Id) && !(!p.VersionKnown && Applied.TryGetValue(p.Id, out var v) && v == p.Available) && (p.Source.Equals("msstore", StringComparison.OrdinalIgnoreCase) ? StoreApps : OtherApps);
+}
+
+public class SiteRelease
+{
+    public string Version, Windows;
+}
+
+/// In-app updates: the website publishes version.json next to CheckUpdates.exe.
+public static class SelfUpdate
+{
+    public const string Site = "https://check-updates.armanalis.workers.dev";
+    public static string VersionUrl => Site + "/version.json";
+    public static string ExeUrl => Site + "/CheckUpdates.exe";
+
+    public static string CurrentVersion
+    {
+        get
+        {
+            var v = typeof(SelfUpdate).Assembly.GetName().Version;
+            return v.Build > 0 ? v.Major + "." + v.Minor + "." + v.Build : v.Major + "." + v.Minor;
+        }
+    }
+
+    /// Reads {"version":"1.3"}. Anything else is ignored, so a bad deploy cannot push a random download.
+    public static string ParseVersion(string json)
+    {
+        if (string.IsNullOrEmpty(json)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(json, "\"version\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)*)\"");
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    public static string ParseHash(string json, string key)
+    {
+        if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([0-9a-fA-F]{64})\"");
+        return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
+    }
+
+    public static SiteRelease ParseRelease(string json)
+    {
+        var version = ParseVersion(json);
+        var hash = ParseHash(json, "windows");
+        if (version == null || hash == null) return null;
+        return new SiteRelease { Version = version, Windows = hash };
+    }
+
+    public static string Sha256Hex(string path)
+    {
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+        using (var fs = File.OpenRead(path))
+            return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+    }
+
+    public static int[] Parts(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return new int[0];
+        var bits = s.Split('.');
+        var outp = new System.Collections.Generic.List<int>();
+        foreach (var b in bits)
+        {
+            int n;
+            var digits = new string(b.TakeWhile(char.IsDigit).ToArray());
+            if (digits.Length == 0 || !int.TryParse(digits, out n)) break;
+            outp.Add(n);
+            if (digits.Length != b.Length) break;
+        }
+        return outp.ToArray();
+    }
+
+    /// "1.3" > "1.2", and "1.3" == "1.3.0".
+    public static bool Newer(string a, string b)
+    {
+        var x = Parts(a); var y = Parts(b);
+        if (x.Length == 0 || y.Length == 0) return false;
+        for (int i = 0; i < Math.Max(x.Length, y.Length); i++)
+        {
+            int p = i < x.Length ? x[i] : 0, q = i < y.Length ? y[i] : 0;
+            if (p != q) return p > q;
+        }
+        return false;
+    }
+
+    public static bool LooksLikeExe(byte[] bytes) =>
+        bytes != null && bytes.Length > 1024 && bytes[0] == (byte)'M' && bytes[1] == (byte)'Z';
 }
 
 public enum Failure { None, NeedsAdmin, InUse, Network, Hash, Cancelled, Reboot, Disk, Busy, NoUpdate, Reinstall, Other }

@@ -10,7 +10,7 @@ Süre: yaklaşık 20 dakika. Her maddeyi işaretle, sorun olanın ekran görünt
 - [ ] Aynı PowerShell penceresinde şunu çalıştır:
       `Get-FileHash $env:LOCALAPPDATA\Programs\CheckUpdates\CheckUpdates.exe`
       Çıkan kod tam olarak şu olmalı:
-      `46B9803226F7ACC8CC36C86C9BB66984A15882FEFCD94B7B5ED6506EF5A9E048`
+      `76DC8255C10B93A1FC2453CE3166B4EF25E4A4698DE14A4624AFD4E8EBBA43BF`
       Aynıysa dosya, Mac'te derlenen dosyanın birebir aynısı demek.
 - [ ] Dosyaya sağ tıkla → **Microsoft Defender ile tara**. "Tehdit bulunamadı" demeli.
 - [ ] Defender bir şey bulursa çalıştırma. Uyarının ekran görüntüsünü al.
@@ -43,6 +43,8 @@ Süre: yaklaşık 20 dakika. Her maddeyi işaretle, sorun olanın ekran görünt
 - [ ] Sağ üstte, butonların üstünde küçük gri `github.com/armanalis/check-updates` linki var; tıklayınca repo açılıyor.
 - [ ] Bir uygulamaya sağ tık → **Listeden Kaldır**. Listeden çıkmalı. ⚙ → "Kaldırılan uygulamalar"da görünmeli; işareti kaldırıp Tamam'a basınca geri gelmeli.
 - [ ] ⚙ → Dil: **English** seç, Tamam. Butonlar ve başlık İngilizce olmalı. **Türkçe**'ye geri al.
+- [ ] ⚙ → Hakkında: **Check Updates 1.3** yazmalı.
+- [ ] Siteye 1.3'ten yeni bir sürüm koyulunca uygulama açılışta üstte güncelleme çubuğu göstermeli; **Güncelle** yeni exe'yi kurup uygulamayı yeniden açmalı.
 - [ ] Güncelleme hata verirse satır turuncu olmalı ve sebebi Türkçe yazmalı (ör. "Uygulama açık. Kapatıp tekrar dene"). Üstüne gelince ayrıntı çıkmalı.
 - [ ] Hatalı satıra sağ tık → **Yönetici Olarak Dene**. Windows izin sorar (UAC), **Evet** de; güncelleme bitmeli.
 

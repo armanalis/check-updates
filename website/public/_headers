@@ -25,3 +25,7 @@
 /install.ps1
   Content-Type: text/plain; charset=utf-8
   Cache-Control: no-cache
+
+/version.json
+  Content-Type: application/json
+  Cache-Control: no-cache
